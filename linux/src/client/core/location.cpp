@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Location procedures of the MCPTT and MCData clients (TS 24.379 clauses 12.1.1.4, 12.1.1.6, 13.3;
@@ -38,7 +38,25 @@ std::vector<BodyPart> Client::with_talking_location(std::vector<BodyPart> parts,
 // participating function that sent the configuration (or the MCPTT server).
 void Client::send_location_report(location::Report report) {
   report.location.timestamp = utc_timestamp();
-  if (!location_alias_.empty()) report.location.functional_alias = std::exchange(location_alias_, {});
+  // TS 24.379 annex F.3.3 (<Report>, <CurrentLocation> f) ii)): "an optional <FunctionalAlias> element containing the
+  // functional alias status change that tiggered the location measurement": only in a report one of whose fired
+  // triggers is a <FunctionalAliasActivation> or <FunctionalAliasDeactivation> (<McpttSignallingEvent> h) V)). The
+  // alias of a change no such trigger reported (none configured) is not that of a later report fired by another one.
+  if (!location_alias_.empty()) {
+    const auto alias = std::exchange(location_alias_, {});
+    const auto &configuration = location_.configuration();
+    const auto alias_trigger = [&](const std::string &id) {
+      for (const auto *triggers : {&configuration.triggers, &configuration.emergency_triggers})
+        for (const auto &trigger : *triggers)
+          if (trigger.id == id && trigger.kind == location::Trigger::Kind::Signalling &&
+              (trigger.event == location::Event::FunctionalAliasActivation ||
+               trigger.event == location::Event::FunctionalAliasDeactivation))
+            return true;
+      return false;
+    };
+    if (std::any_of(report.triggers.begin(), report.triggers.end(), alias_trigger))
+      report.location.functional_alias = alias;
+  }
   const auto body = location::to_xml(report, location::Service::Mcptt);
   const auto target = location_server_.empty() ? service() : location_server_;
   sip_.request("MESSAGE", target, mcptt_location_mime, body,
@@ -229,7 +247,11 @@ void Client::location_position_command(std::istringstream &in, std::uint64_t now
   location_.position(point, now);
   mcdata_location_.position(point, now);
   mcvideo_location_.position(point, now);
+  seal_reporter_.position(point, now);
   mcvideo_alias_location(point);
+  mcvideo_location_rules(point);
+  mcptt_location_rules(point);
+  if (mcdata_enabled()) mcdata_location_rules(point);
   status_["location_position"] = {lat, lon};
 }
 
@@ -253,6 +275,7 @@ void Client::location_radio_command(std::istringstream &in, std::uint64_t now) {
   location_.radio(names.at(dimension), value, now);
   mcdata_location_.radio(names.at(dimension), value, now);
   mcvideo_location_.radio(names.at(dimension), value, now);
+  seal_reporter_.radio(names.at(dimension), value, now);
 }
 
 //------------------------------------------------------------------------------
@@ -320,7 +343,11 @@ void Client::location_tick(std::uint64_t now) {
       location_.position(point, now);
       mcdata_location_.position(point, now);
       mcvideo_location_.position(point, now);
+      seal_reporter_.position(point, now);
       mcvideo_alias_location(point);
+      mcvideo_location_rules(point);
+      mcptt_location_rules(point);
+      if (mcdata_enabled()) mcdata_location_rules(point);
     }
   }
   location_.set_emergency(location_emergency());
@@ -370,6 +397,16 @@ void Client::mcdata_send_location(std::vector<BodyPart> parts, std::vector<SipHe
   sip_.request("MESSAGE", target, type, body, headers, [this, done](const SipResponse &response) {
     if (response.status_code >= 200) done(mcdata_opened_response(response));
   });
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 17.3.3.1: the report answering a location information request. TS 24.282 clause 6.2.5.1 p2 4)c):
+// its <CurrentLocation> holds "at least a <CurrentCoordinate> element", whatever elements the configuration requests
+// (the shared reporter gives only the requested ones, as TS 24.379 13.3.3.1 has it for MCPTT).
+location::Report Client::mcdata_location_answer(const std::string &request_id, std::uint64_t now) {
+  auto report = mcdata_location_.answer(request_id, now);
+  if (!report.location.coordinate) report.location.coordinate = mcdata_location_.last_position();
+  return report;
 }
 
 //------------------------------------------------------------------------------
@@ -444,7 +481,7 @@ std::optional<SipResponse> Client::mcdata_location_incoming(const SipMessage &me
     event("mcdata_location_request_received", {{"request_id", request->id}});
     schedule([this, id = request->id] {
       mcdata_location_.set_emergency(mcdata_location_emergency());
-      mcdata_send_location_report(mcdata_location_.answer(id, monotonic_ms()));
+      mcdata_send_location_report(mcdata_location_answer(id, monotonic_ms()));
     });
   } else {
     auto entry = location::to_json(std::get<location::Report>(content));
@@ -457,9 +494,9 @@ std::optional<SipResponse> Client::mcdata_location_incoming(const SipMessage &me
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 16.2.1.5: entry into an emergency alert area starts an MCData emergency alert;
-// TS 24.282 clause 16.2.1.4: entry into or exit from a group geographic area affiliates to or leaves the group.
-// Limitation: the MCData client affiliates its configured group set as a whole, so it acts only on a notice naming
-// its configured group.
+// TS 24.282 clause 16.2.1.4: entry into or exit from a group geographic area affiliates to or leaves the group the
+// participating function indicates (<associated-group-id>), through clause 8.2.2: one PUBLISH changing that group
+// only, the user's other groups kept.
 void Client::mcdata_area_notice(const mcdata::Info &info) {
   Json entry;
   if (info.emergency_alert_area) {
@@ -478,15 +515,20 @@ void Client::mcdata_area_notice(const mcdata::Info &info) {
     }
   } else {
     entry = {{"kind", "group_geographic_area"}, {"entered", *info.group_geo_area}, {"group_id", info.associated_group}};
-    if (info.associated_group == mcdata_group()) {
+    if (!info.associated_group.empty()) {
       try {
-        mcdata_affiliate(*info.group_geo_area);
+        const std::vector<std::string> group{info.associated_group};
+        // 2)a)ii) / 2)b)ii): affiliate to / de-affiliate from the indicated group (nothing to send when the client
+        // already is / is not affiliated to it)
+        const bool sent = *info.group_geo_area ? mcdata_change_affiliation(group, {})
+                                               : mcdata_change_affiliation({}, group);
         entry["affiliation"] = *info.group_geo_area;
+        entry["publish"] = sent;
       } catch (const std::exception &error) {
         entry["affiliation_error"] = error.what();
       }
     } else
-      entry["affiliation_error"] = "the client affiliates to its configured MCData group only";
+      entry["affiliation_error"] = "no <associated-group-id> in the notification";
   }
   mcdata_area_notices_received_.push_back(entry);
   event("mcdata_location_area_notice", entry);

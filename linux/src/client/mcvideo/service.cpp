@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCVideo client: media security keys, service authorisation, affiliation, test commands and status
@@ -9,6 +9,9 @@
 // TS 33.180 V19.4.0 (Rel-19), RFC 5875.
 
 #include "client.hpp"
+
+#include <cstdlib>
+#include <fstream>
 
 namespace mcx {
 
@@ -70,6 +73,7 @@ void Client::mcvideo_bind_pck(const keying::KeyMessage &key, bool initiator) {
   call.local.key_mgmt.clear();
   mcvideo_protection_.set_private(key, initiator);
   call.pck_id = key.csb_id;
+  keylog_pck(key, mcvideo_user());
   status_["mcvideo_private_key_id"] = key.csb_id;
   event("mcvideo_private_call_key", {{"pck_id", key.csb_id}, {"initiator", initiator}});
 }
@@ -130,8 +134,7 @@ SipResponse Client::mcvideo_key_notify(const SipMessage &message) {
     response.status_code = 481; // RFC 6665 section 4.1.3
     return response;
   }
-  const auto in_use = mcvideo_key_group_of(mcvideo_call_ && !mcvideo_call_->group.empty() ? mcvideo_call_->group
-                                                                                          : mcvideo_group());
+  const auto in_use = mcvideo_call_key_group();
   if (get_header(message.headers, "Subscription-State").starts_with("terminated")) {
     mcvideo_group_keys_.erase(key_group);
     mcvideo_wanted_key_groups_.erase(key_group); // asked again only when called again
@@ -178,6 +181,58 @@ std::string Client::mcvideo_key_group_of(const std::string &group) const {
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 5.7: the group whose GMK keys the call in progress: for an end-to-end protected ad hoc group call
+// the preconfigured group of its <preconfigured-group-id> (TS 24.281 clauses 22.2.2.1.1 2xx step 3 and 22.2.2.1.2
+// step 8), otherwise that of the call's group (mcvideo_key_group_of); without a call, the selected group's.
+std::string Client::mcvideo_call_key_group() const {
+  if (mcvideo_call_ && mcvideo_call_->type == "adhoc" && !mcvideo_call_->security_group.empty())
+    return mcvideo_call_->security_group;
+  return mcvideo_key_group_of(mcvideo_call_ && !mcvideo_call_->group.empty() ? mcvideo_call_->group : mcvideo_group());
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 22.1 (as TS 24.379 clause 17.1: "the security related information is used from this preconfigured
+// group") and TS 33.180 clause 5.7: the preconfigured groups whose GMK an end-to-end protected MCVideo ad hoc group call
+// may be keyed with, subscribed to from the start so that the first invitation finds the key:
+// mcvideo.adhoc_security_groups, or, when that is absent, mcptt.adhoc_security_groups (one preconfigured group, with
+// its MCPTT and MCVideo configurations, serving both services, as the lab's).
+std::vector<std::string> Client::mcvideo_configured_adhoc_security_groups() const {
+  const auto configured = [this](const char *service) -> std::optional<std::vector<std::string>> {
+    const auto section = cfg_.value(service, Json::object());
+    if (!section.is_object() || !section.contains("adhoc_security_groups")) return std::nullopt;
+    return section.at("adhoc_security_groups").get<std::vector<std::string>>();
+  };
+  return client_rules::mcvideo_adhoc_security_groups(configured("mcvideo"), configured("mcptt"));
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 22.2.2.1.1 (on the 2xx, step 3) and clause 22.2.2.1.2 step 8: "if the <preconfigured-group-id>
+// element received [...], shall use the security related information from the group configuration associated with the
+// received preconfigured group identity": the ad hoc call's video is keyed with that group's GMK (TS 33.180 clause
+// 5.7). [received]: the <preconfigured-group-id> of the 2xx or INVITE (empty in a re-INVITE without it: the call keeps
+// its group, client_rules::adhoc_key_group). False without the group or its GMK; the group's GMK is then subscribed to
+// for later calls.
+bool Client::mcvideo_use_adhoc_security(const std::string &received) {
+  const auto preconfigured =
+      client_rules::adhoc_key_group(received, mcvideo_call_ ? mcvideo_call_->security_group : std::string{});
+  if (mcvideo_call_) mcvideo_call_->security_group = preconfigured;
+  if (preconfigured.empty()) {
+    event("mcvideo_adhoc_security_unavailable", {{"reason", "no preconfigured-group-id"}, {"received", received}});
+    return false;
+  }
+  if (mcvideo_adhoc_security_groups_.insert(preconfigured).second)
+    schedule([this] { mcvideo_update_key_subscriptions(); });
+  if (!mcvideo_use_group_key(preconfigured) || !mcvideo_protection_.group_ready()) {
+    event("mcvideo_group_key_missing",
+          {{"group_id", mcvideo_call_ ? mcvideo_call_->group : std::string{}}, {"key_group", preconfigured}});
+    return false;
+  }
+  event("mcvideo_adhoc_security",
+        {{"group_id", mcvideo_call_ ? mcvideo_call_->group : std::string{}}, {"key_group", preconfigured}});
+  return true;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.281 clause 4.7.1: select the GMK of [group] for the media; false when it is not held (it is then subscribed
 // to, so that a later call finds it).
 bool Client::mcvideo_use_group_key(const std::string &group) {
@@ -208,6 +263,9 @@ void Client::mcvideo_update_key_subscriptions() {
   for (const auto &group : mcvideo_groups_) wanted.insert(mcvideo_key_group_of(group));
   for (const auto &group : mcvideo_extra_groups_) wanted.insert(mcvideo_key_group_of(group));
   for (const auto &[tgi, regroup] : mcvideo_regroups_.items()) wanted.insert(mcvideo_key_group_of(tgi));
+  // TS 24.281 clause 22.1 with TS 33.180 clause 5.7: the preconfigured groups providing the security of ad hoc calls.
+  for (const auto &group : mcvideo_configured_adhoc_security_groups()) wanted.insert(group);
+  wanted.insert(mcvideo_adhoc_security_groups_.begin(), mcvideo_adhoc_security_groups_.end());
   wanted.erase(mcvideo_key_group_);
   wanted.erase(std::string{});
   for (auto it = mcvideo_extra_key_subscriptions_.begin(); it != mcvideo_extra_key_subscriptions_.end();) {
@@ -356,7 +414,7 @@ void Client::mcvideo_result(const std::string &action, const SipResponse &respon
 // 7.2.1: the mcvideo-info (and the CSK upload) in a REGISTER of its own, which the SIP core passes to the MCVideo
 // server in a third-party REGISTER (clause 7.3.2); a REGISTER while authorised renews the authorisation. The test
 // aid stays a PUBLISH.
-void Client::mcvideo_authorize(const std::string &token) {
+void Client::mcvideo_authorize(const std::string &token, std::uint64_t csk_outlive_unix) {
   if (!mcvideo_enabled() || token_.empty() || logged_off_) return;
   const bool by_register = authorise_by_register() && token.empty();
   McpttInfo info;
@@ -371,21 +429,26 @@ void Client::mcvideo_authorize(const std::string &token) {
   std::vector<BodyPart> parts{{mcvideo_service.info_mime, service_info_xml(info, mcvideo_service)}};
   // TS 24.281 clause 7.2.2 6): the current answer mode and the selected user profile's index (clause 7.2.3 4)).
   if (!by_register) parts.push_back({"application/poc-settings+xml", mcvideo_poc_settings()});
-  // TS 33.180 clause 5.4 (TS 24.281 clause 4.7): the CSK in a new authorisation only, a new one after an ended
-  // authorisation; a renewal carries none, the server holding it.
-  if (!refresh && token.empty() && mcvideo_keys_ && mcvideo_csk_upload_.empty() && mcvideo_csk_) {
-    auto [video_csk, video_upload] = mcvideo_keys_->make_csk(mcvideo_service_uri());
-    mcvideo_protection_.set_floor(video_csk);
+  // TS 24.281 clause 7.2.2 step 3 and clause 7.2.1 (TS 33.180 clauses 5.4 and 9.2.1.2, TS 24.281 clause 4.7): each
+  // service authorisation, a renewal with the renewed access token as well, carries a new CSK (as the MCPTT client's,
+  // new_csk_upload); the one it replaces is still accepted for received XML until the server answers.
+  if (token.empty() && mcvideo_keys_ && mcvideo_csk_upload_.empty() && mcvideo_csk_) {
+    auto [video_csk, video_upload] = mcvideo_keys_->make_csk(mcvideo_service_uri(), csk_outlive_unix);
+    if (refresh) mcvideo_csk_replaced_ = mcvideo_csk_;
+    mcvideo_protection_.set_floor(video_csk, mcvideo_floor_streams());
     mcvideo_csk_upload_ = std::move(video_upload);
     mcvideo_csk_ = video_csk;
     status_["mcvideo_csk_id"] = video_csk.csb_id;
   }
-  const bool uploading = !refresh && !mcvideo_csk_upload_.empty();
+  const bool uploading = !mcvideo_csk_upload_.empty();
   if (uploading) parts.push_back({"application/mikey", mcvideo_csk_upload_});
   if (token.empty()) ++mcvideo_authorization_retry_.generation;
   auto answered = [this, probe = !token.empty(), refresh, uploading, by_register](const SipResponse &response) {
     mcvideo_result("authorize", response);
     if (probe) return; // the real authorisation stays as it was
+    // An upload is answered: the next authorisation makes a new CSK (an I_MESSAGE is accepted once).
+    if (uploading) mcvideo_csk_upload_.clear();
+    mcvideo_csk_replaced_.reset();
     if (response.status_code != 200) {
       // TS 24.281 clause 7.2.2: not authorised, and so not affiliated.
       mcvideo_authorized_ = mcvideo_affiliated_ = false;
@@ -412,7 +475,6 @@ void Client::mcvideo_authorize(const std::string &token) {
     }
     mcvideo_auth_etag_ = get_header(response.headers, "SIP-ETag");
     mcvideo_authorization_retry_.attempts = 0;
-    if (uploading) mcvideo_csk_upload_.clear();
     // A refresh (the renewed access token) changes nothing else: no new log-on, subscriptions or affiliation.
     if (refresh && mcvideo_authorized_) {
       event("mcvideo_service_authorization_renewed");
@@ -447,9 +509,13 @@ void Client::mcvideo_authorize(const std::string &token) {
 
 //------------------------------------------------------------------------------
 // TS 24.281 clause 8.2.1.3: the affiliation status determination procedure: SUBSCRIBE to this user's affiliation
-// status at the MCVideo server.
-void Client::mcvideo_subscribe() {
-  if (!mcvideo_authorized_ || !mcvideo_subscription_.empty()) return;
+// status at the MCVideo server. granted, when given, learns whether the subscription was granted (clause 9.2.4.2.2
+// step 1 b) waits for it); false at once when no subscription can be made now.
+void Client::mcvideo_subscribe(std::function<void(bool)> granted) {
+  if (!mcvideo_authorized_ || !mcvideo_subscription_.empty()) {
+    if (granted) granted(!mcvideo_subscription_.empty());
+    return;
+  }
   mcvideo_status_known_ = false;
   // Step 2: the mcvideo-info with <mcvideo-request-uri> set to this user's MCVideo ID; step 7: the groups of this user
   // at this client, restricted with a simple-filter body (clause 8.3.2.2).
@@ -462,15 +528,17 @@ void Client::mcvideo_subscribe() {
   mcvideo_subscription_ = sip_.subscribe(
       mcvideo_service_uri(), "presence", 4294967295u,
       {{"P-Preferred-Service", mcvideo_service.icsi}, {"Accept", "application/pidf+xml"}},
-      [this](const SipResponse &response) {
+      [this, granted = std::move(granted)](const SipResponse &response) {
         if (response.status_code < 200) return;
         if (response.status_code >= 300) {
           mcvideo_subscription_.clear();
           failure("MCVideo affiliation subscription: " + std::to_string(response.status_code));
+          if (granted) granted(false);
           return;
         }
         // TS 24.281 clause 8.2.1.3 step 4 (Expires 4294967295); refreshed before the granted end.
         subscription_granted(response, mcvideo_subscription_expires_, mcvideo_subscription_refresh_at_);
+        if (granted) granted(true);
       },
       type, body);
 }
@@ -625,11 +693,13 @@ void Client::mcvideo_publish_affiliation(bool affiliate, const std::vector<std::
 //   [emergency|imminent]   mcvideo-private <MCVideo ID> [auto|manual|force-auto] [no-control] [emergency] [alert]
 //   [implicit]
 //   mcvideo-answer   mcvideo-reject   mcvideo-transmit   mcvideo-end (also mcvideo-release)
-//   mcvideo-emergency on|off [alert|alert=<MCVideo ID>]   mcvideo-imminent on|off   mcvideo-alert on|off
+//   mcvideo-emergency on|off [alert|alert=<MCVideo ID>]   mcvideo-imminent on|off   mcvideo-alert on
+//   mcvideo-alert off [user=<MCVideo ID>] [group=<group>] [emergency]   mcvideo-group <group> [affiliate]
 //   mcvideo-imminent-cancel [group]   mcvideo-queue-position
 //   mcvideo-gdd-subscribe <group> [fetch] [status|broadcast|regroup|call|affiliated]...
 //   mcvideo-gdd-resubscribe <group>   mcvideo-gdd-unsubscribe <group>
 //   mcvideo-receive   mcvideo-stop-receiving   mcvideo-hangup
+//   mcvideo-pre-establish   mcvideo-pre-release (mcvideo/pre_established.cpp; mcvideo.pre_established)
 //   mcvideo-push <MCVideo ID> [auto|manual|force-auto]   mcvideo-pull <MCVideo ID> [auto|manual|force-auto]
 //   mcvideo-remote-transmit <MCVideo ID>   mcvideo-remote-cancel <MCVideo ID>
 //   mcvideo-push-server   mcvideo-pull-server <video URL>
@@ -654,8 +724,21 @@ void Client::mcvideo_command(const std::string &cmd) {
   if (verb == "mcvideo-affiliate") return mcvideo_affiliate(true, argument);
   // TS 24.281 clause 8.2.1.2: no longer interested in any group, or (with a group) in that group only.
   if (verb == "mcvideo-deaffiliate") {
-    if (argument.empty()) return mcvideo_affiliate(false);
+    // TS 24.281 clause 8.2.1.2: a group a fulfilled rule affiliated and <manual-deaffiliation-not-allowed-if-
+    // affiliation-rules-are-met> locks: the request suppressed (mcvideo/location_rules.cpp).
+    if (argument.empty()) {
+      std::vector<std::string> all(mcvideo_extra_groups_.begin(), mcvideo_extra_groups_.end());
+      all.insert(all.end(), mcvideo_groups_.begin(), mcvideo_groups_.end());
+      if (!mcvideo_group().empty()) all.push_back(mcvideo_group());
+      mcvideo_check_manual_deaffiliation(all);
+      mcvideo_affiliate(false);
+      mcvideo_area_left_groups_.clear(); // no longer interested in any group: none to affiliate again
+      mcvideo_rule_affiliated_groups_.clear();
+      return;
+    }
+    mcvideo_check_manual_deaffiliation({argument});
     if (!mcvideo_change_affiliation({}, {argument})) throw std::runtime_error("not affiliated to " + argument);
+    mcvideo_rule_affiliated_groups_.erase(argument);
     return;
   }
   if (verb == "mcvideo-authorize") return mcvideo_authorize(argument);
@@ -703,9 +786,34 @@ void Client::mcvideo_command(const std::string &cmd) {
   if (verb == "mcvideo-queue-position") return mcvideo_queue_position_request();
   // TS 24.281 clause 9.2.5.2.1: mcvideo-imminent-cancel [group].
   if (verb == "mcvideo-imminent-cancel") return mcvideo_imminent_cancel(argument);
+  // mcvideo-alert on: TS 24.281 clause 11.2.1.1 on the selected group. mcvideo-alert off [user=<MCVideo ID>]
+  // [group=<group>] [emergency]: clause 11.2.1.2, this user's alert, or with user= another user's (4) c)
+  // <originated-by>), on the selected group or group=, with emergency also the group's in-progress emergency state
+  // (5)).
   if (verb == "mcvideo-alert") {
-    if (argument != "on" && argument != "off") throw std::runtime_error("mcvideo-alert on|off");
-    return mcvideo_alert(argument == "on");
+    constexpr auto usage = "mcvideo-alert on | mcvideo-alert off [user=<MCVideo ID>] [group=<group>] [emergency]";
+    if (argument != "on" && argument != "off") throw std::runtime_error(usage);
+    std::string user, group;
+    bool emergency = false;
+    for (std::string word; words >> word;) {
+      if (argument == "off" && word.starts_with("user=") && word.size() > 5)
+        user = word.substr(5);
+      else if (argument == "off" && word.starts_with("group=") && word.size() > 6)
+        group = word.substr(6);
+      else if (argument == "off" && word == "emergency")
+        emergency = true;
+      else
+        throw std::runtime_error(usage);
+    }
+    return mcvideo_alert(argument == "on", user, group, emergency);
+  }
+  // mcvideo-group <group> [affiliate]: the user selects the group (mcvideo/group_selection.cpp).
+  if (verb == "mcvideo-group") {
+    std::string option;
+    words >> option;
+    if (argument.empty() || (!option.empty() && option != "affiliate") || words >> option)
+      throw std::runtime_error("mcvideo-group <group> [affiliate]");
+    return mcvideo_select_group(argument, option == "affiliate");
   }
   if (verb == "mcvideo-private") return mcvideo_private_command(argument, words);
 
@@ -795,6 +903,8 @@ void Client::mcvideo_command(const std::string &cmd) {
   if (verb == "mcvideo-end" || verb == "mcvideo-release") return mcvideo_end_transmission();
   if (verb == "mcvideo-receive" || verb == "mcvideo-stop-receiving") return mcvideo_reception_command(verb);
   if (verb == "mcvideo-hangup") return mcvideo_hangup_command();
+  if (verb == "mcvideo-pre-establish") return mcvideo_pre_establish();
+  if (verb == "mcvideo-pre-release") return mcvideo_pre_release();
   if (verb == "mcvideo-adhoc-release") return mcvideo_adhoc_release_command();
   // TS 24.281 clause 9.2.3.2: the user subscribes to, or unsubscribes from, the call's conference event package.
   if (verb == "mcvideo-conference-subscribe") {
@@ -1016,9 +1126,12 @@ void Client::mcvideo_hangup_command() {
   if (!mcvideo_call_) throw std::runtime_error("no MCVideo call");
   // TS 24.281 clause 15.2.1.3 step 1: an ambient viewing call is released only with the release capability.
   if (!mcvideo_call_->may_release) throw std::runtime_error("ambient viewing call release not allowed");
-  // TS 24.281 clause 6.2.8.1.17 step 1 c): an emergency group call released while its alert is "MVEA 2: emergency-
-  // alert-confirm-pending" (the call still being established) returns the alert state to "MVEA 1: no-alert".
-  if (mcvideo_call_->group_alert && mcvideo_group_alert_state_ == 2) mcvideo_set_group_alert_state(1);
+  // TS 24.281 clauses 6.2.8.1.17 and 6.2.8.1.18: a priority group or private call released while in progress or being
+  // established.
+  mcvideo_priority_released();
+  // TS 24.281 clauses 6.2.5.2 and 15.2.2.3 (a call over the pre-established session), 22.2.4.2.1 (leave an ad hoc
+  // group session within it): the REFER "BYE".
+  if (mcvideo_call_->over_pre) return mcvideo_pre_release_call("hangup", false);
   const auto dialog = mcvideo_call_->dialog;
   mcvideo_end_call("hangup");
   return sip_.bye(dialog);
@@ -1031,6 +1144,8 @@ void Client::mcvideo_hangup_command() {
 // 6.2.4.1: a BYE without this Reason).
 void Client::mcvideo_adhoc_release_command() {
   if (!mcvideo_call_ || mcvideo_call_->type != "adhoc") throw std::runtime_error("no MCVideo ad hoc group call");
+  // TS 24.281 clause 22.2.3.2.1: within the pre-established session, the REFER "BYE" of clause 6.2.5.2 with the Reason.
+  if (mcvideo_call_->over_pre) return mcvideo_pre_release_call("release", true);
   const auto dialog = mcvideo_call_->dialog;
   mcvideo_end_call("release");
   return sip_.bye(dialog, {}, {{"Reason", "SIP;cause=200;text=\"User requested release\""}});
@@ -1040,6 +1155,7 @@ void Client::mcvideo_adhoc_release_command() {
 // Helper: publish the MCVideo state in the status document.
 void Client::mcvideo_status() {
   mcvideo_call_status();
+  mcvideo_pre_status();
   status_["mcvideo_alerting"] = mcvideo_alerting_;
   status_["mcvideo_alerts"] = mcvideo_alerts_;
   status_["mcvideo_priority_result"] = mcvideo_alert_result_;

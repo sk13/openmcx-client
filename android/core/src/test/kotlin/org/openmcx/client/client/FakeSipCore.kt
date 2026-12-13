@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.client
@@ -25,7 +25,19 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 internal class FakeSipCore(
                             /** A status other than 200 for a request (e.g. one service's authorisation PUBLISH), or null. */
-                            val statusFor: (SipRequest) -> Int? = { null }) : Connection {
+                            val statusFor: (SipRequest) -> Int? = { null },
+                            /** Whether the final answer of a request is held back until [releaseHeld] (a late 480). */
+                            val holdFor: (SipRequest) -> Boolean = { false },
+                            /** Header fields added to the answer of a request (e.g. Retry-After with a refusal). */
+                            val headersFor: (SipRequest) -> List<Pair<String, String>> = { emptyList() },
+                            /** A body (content type and bytes) for the answer of a request (e.g. an INVITE's SDP), or null. */
+                            val bodyFor: (SipRequest) -> Pair<String, ByteArray>? = { null },
+                            /** The body of a refusal ([statusFor]); none by default. */
+                            val refusalBodyFor: (SipRequest) -> Pair<String, ByteArray>? = { null },
+                            /** Run as the client's answer to a request is written, before it is recorded (e.g. to hold the write). */
+                            val onAnswer: (SipResponse) -> Unit = {},
+                            /** What the core does after its 200 to a request (e.g. the NOTIFY that follows an affiliation PUBLISH). */
+                            val afterOk: (SipRequest, FakeSipCore) -> Unit = { _, _ -> }) : Connection {
     val requests = CopyOnWriteArrayList<SipRequest>()
     val answers = LinkedBlockingQueue<SipResponse>()
     private val toClient = LinkedBlockingQueue<ByteArray>()
@@ -55,7 +67,7 @@ internal class FakeSipCore(
             val bytes = pending.toByteArray().also { pending.reset() }
             for (item in framer.feed(bytes, bytes.size)) {
                 when (val message = (item as? Framed.Message)?.message) {
-                    is SipResponse -> answers.put(message)
+                    is SipResponse -> { onAnswer(message); answers.put(message) }
                     is SipRequest -> answer(message)
                     else -> {}
                 }
@@ -76,11 +88,27 @@ internal class FakeSipCore(
             "PUBLISH" -> headers.add("SIP-ETag", "e${requests.size}").add("Expires", request.headers["Expires"] ?: "0")
             "SUBSCRIBE" -> headers.add("Expires", if (event == "reg") "3761" else request.headers["Expires"]!!)
         }
-        statusFor(request)?.let { toClient.put(SipResponse(it, "Refused", headers).encode()); return }
-        toClient.put(SipResponse(200, "OK", headers).encode())
+        headersFor(request).forEach { (name, value) -> headers.add(name, value) }
+        statusFor(request)?.let {
+            val refused = refusalBodyFor(request)
+            if (refused != null) headers.add("Content-Type", refused.first)
+            val refusal = SipResponse(it, "Refused", headers, refused?.second ?: ByteArray(0)).encode()
+            if (holdFor(request)) held += refusal else toClient.put(refusal)
+            return
+        }
+        val body = bodyFor(request)
+        if (body != null) headers.add("Content-Type", body.first)
+        val ok = SipResponse(200, "OK", headers, body?.second ?: ByteArray(0)).encode()
+        if (holdFor(request)) held += ok else toClient.put(ok)
+        afterOk(request, this)
         if (request.method == "SUBSCRIBE" && event == "presence" && request.headers["Expires"] == "0")
             notify(request, "presence", "terminated;reason=timeout", null, null)
     }
+
+    private val held = CopyOnWriteArrayList<ByteArray>()
+
+    /** Send the answers held back ([holdFor]). */
+    fun releaseHeld() { held.forEach { toClient.put(it) }; held.clear() }
 
     /** The client's contact as it registered it. */
     fun contact(): String = requests.last { it.method == "REGISTER" }.headers["Contact"]!!.substringAfter('<').substringBefore('>')
@@ -99,6 +127,21 @@ internal class FakeSipCore(
         toClient.put(SipRequest("NOTIFY", subscribe.headers["Contact"]!!.substringAfter('<').substringBefore('>'), headers,
             body?.toByteArray() ?: ByteArray(0)).encode())
     }
+
+    /** A MESSAGE from the core to the client's contact, out of any dialog. */
+    fun message(type: String, body: String, from: String = "sip:mcptt@mcx.test", extra: List<Pair<String, String>> = emptyList()) {
+        val headers = Headers()
+            .add("Via", "SIP/2.0/TLS 127.0.0.1:5061;branch=z9hG4bKcorem${cseq.get()}")
+            .add("Max-Forwards", "70")
+            .add("From", "<$from>;tag=corem").add("To", "<sip:alice@mcx.test>")
+            .add("Call-ID", "message${cseq.get()}@core").add("CSeq", "${cseq.getAndIncrement()} MESSAGE")
+            .add("Content-Type", type)
+        extra.forEach { (name, value) -> headers.add(name, value) }
+        toClient.put(SipRequest("MESSAGE", contact(), headers, body.toByteArray()).encode())
+    }
+
+    /** Any request from the core to the client (an INVITE, a BYE, a CANCEL), as built by the test. */
+    fun send(request: SipRequest) = toClient.put(request.encode())
 
     fun regSubscribe(): SipRequest = requests.first { it.method == "SUBSCRIBE" && it.headers["Event"] == "reg" }
 

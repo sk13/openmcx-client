@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcvideo
@@ -13,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.openmcx.client.media.AmrWb
 import org.openmcx.client.media.AudioDevices
 import org.openmcx.client.media.JitterBuffer
@@ -26,6 +27,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
@@ -66,6 +68,8 @@ class VideoStats {
     val skippedBeforeKey = AtomicInteger()
     val audioSent = AtomicInteger()
     val audioReceived = AtomicInteger()
+    /** RTP packets discarded outside 'U: has permission to receive' (TS 24.581 §6.2.5.1). */
+    val rtpDiscarded = AtomicInteger()
     @Volatile var lost = 0
     /** "<ssrc>:<rtp timestamp>" to a hash of the picture's NAL units, as sent and as received. */
     val sent: MutableMap<String, String> = ConcurrentHashMap()
@@ -109,9 +113,19 @@ class VideoMediaSession(
     @Volatile var protection: CallProtection? = null
     /** The call's transmission events (the UI and the service). */
     var events: TransmissionListener? = null
+    /**
+     * The Transmission Indicator of the call's requests (TS 24.581 §6.2.4.3.2 step 2b, §6.2.5.3.3 step 1b): the call's
+     * type when each request is made ([TxIndicator.of]). Set before [start].
+     */
+    @Volatile var indicator: () -> Int = { 0 }
+    /** This user's MCVideo ID, which names its transmission (TS 24.581 §9.2.21). Set before [start]. */
+    @Volatile var ownUser: String? = null
     /** The decoder of received video, from the first key picture on (the app shows its output). */
     @Volatile var renderer: VideoRenderer? = null
         private set
+
+    /** A call over the pre-established session: its ports stay open, and free of this call's readers, after [stop]. */
+    @Volatile var keepPorts = false
 
     private val jobs = mutableListOf<Job>()
     private var transmitting: Job? = null
@@ -125,17 +139,28 @@ class VideoMediaSession(
     private var videoTsBase = random.nextInt().toLong() and 0xffffffffL
     @Volatile private var sendingVideoSsrc: Long = local.videoSsrc
 
-    fun start(remote: RemoteVideoMedia, ownVideoPayloadType: Int) {
-        val implicit = local.implicitRequest && remote.transmissionControl
+    /**
+     * Start the media of the negotiated call. [priority] and [receptionPriority] are the Transmission and Reception
+     * Priority fields to request with (TS 24.581 §6.2.4.3.2 step 2a, §6.2.5.3.3 step 1a, [TransmissionPriority]),
+     * [timers] T100 to T104 and C100 to C104; with [grantedInAnswer] the 200 (OK)'s "mc_granted" granted our implicit
+     * request (§12.1.2.2 NOTE 3), the RTP media sent with the answer's "mc_audio_ssrc" and "mc_video_ssrc" (§14.4).
+     */
+    fun start(remote: RemoteVideoMedia, ownVideoPayloadType: Int, priority: Int? = null, receptionPriority: Int? = null,
+              timers: TransmissionTimers = TransmissionTimers(), grantedInAnswer: Boolean = false) {
+        // §6.2.4.2.2: 'U: pending request to transmit' only for this client's own implicit request (TS 24.281 §6.4).
+        val implicit = local.ownImplicitRequest && remote.transmissionControl
         this.remote = remote
         videoPt = ownVideoPayloadType
-        control = TransmissionParticipant(scope, remote.controlSsrc ?: 0, ::sendControl, this, remote.priority)
+        control = TransmissionParticipant(scope, remote.controlSsrc ?: 0, ::sendControl, this, priority,
+            timers = timers, receptionPriority = receptionPriority,
+            ownUser = ownUser, ownAudioSsrc = local.audioSsrc, ownVideoSsrc = local.videoSsrc, indicator = { indicator() })
         jobs += scope.launch(Dispatchers.IO) { receiveVideo() }
         jobs += scope.launch(Dispatchers.IO) { receiveAudio() }
         jobs += scope.launch(Dispatchers.IO) {
             // Started before the control port is read: the server may grant at once (a push to it), and a message
             // that finds the participant not yet started is dropped. Meanwhile it waits in the socket's buffer.
             control.start(implicit)
+            if (grantedInAnswer && implicit) control.grantedInAnswer(remote.grantedAudioSsrc, remote.grantedVideoSsrc)
             // Without transmission control each party sends at once, with the SSRCs of its own SDP.
             if (remote.transmissionControl) receiveControl() else granted(null, null, null)
         }
@@ -152,10 +177,11 @@ class VideoMediaSession(
 
     private suspend fun receiveControl() {
         val buffer = ByteArray(1500)
-        while (scope.isActive) {
+        while (currentCoroutineContext().isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
-            try { ports.control.receive(packet) } catch (e: Exception) { return }
+            try { ports.control.receive(packet) } catch (e: SocketTimeoutException) { continue } catch (e: Exception) { return }
             val raw = buffer.copyOf(packet.length)
+            if (CallProtection.isStun(raw)) continue
             val clear = protection?.let { it.unprotectControl(raw) ?: run { onEvent("control: SRTCP failed to authenticate"); null } } ?: raw.takeIf { protection == null }
             if (clear == null) continue
             val message = try { TransmissionMessage.decode(clear) } catch (e: TransmissionCodecError) {
@@ -170,18 +196,33 @@ class VideoMediaSession(
 
     // Receiving.
 
+    /**
+     * TS 24.581 §6.2.5.1: "If an RTP media packet arrives in a state where there is no specific procedure specified for
+     * the RTP media packets ... the transmission participant shall discard" it; only 'U: has permission to receive' has one
+     * (§6.2.5.5.2). It speaks of RTP media packets: the audio like the video. Without transmission control there is no
+     * reception control.
+     */
+    private fun mayReceive(): Boolean {
+        if (remote?.transmissionControl != true || control.reception.value == RxState.HAS_PERMISSION) return true
+        stats.rtpDiscarded.incrementAndGet()
+        return false
+    }
+
     private suspend fun receiveVideo() {
         val buffer = ByteArray(2048)
         val depacketizer = H264Depacketizer()
         var ssrc: Long? = null
         var lastTimestamp = 0L
         var awaitingKey = true
-        while (scope.isActive) {
+        while (currentCoroutineContext().isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
-            try { ports.video.receive(packet) } catch (e: Exception) { return }
+            try { ports.video.receive(packet) } catch (e: SocketTimeoutException) { continue } catch (e: Exception) { return }
+            if (CallProtection.isStun(buffer, packet.length)) continue
             val data = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue } ?: buffer.copyOf(packet.length)
             val rtp = RtpPacket.parse(data, data.size) ?: continue
             if (rtp.payloadType != videoPt || control.state.value == TxState.HAS_PERMISSION) continue
+            // Discarded packets break the stream: what is received next starts it afresh, from a key picture.
+            if (!mayReceive()) { ssrc = null; continue }
             // The same transmitter's next transmission keeps its SSRC but is a new stream (a new encoder, maybe another
             // camera and size): a jump of the RTP time backwards, or more than 10 s forwards, starts it like a new SSRC.
             val step = (rtp.timestamp - lastTimestamp).toInt()
@@ -220,12 +261,13 @@ class VideoMediaSession(
     private suspend fun receiveAudio() {
         val buffer = ByteArray(1500)
         var ssrc: Long? = null
-        while (scope.isActive) {
+        while (currentCoroutineContext().isActive) {
             val packet = DatagramPacket(buffer, buffer.size)
-            try { ports.audio.receive(packet) } catch (e: Exception) { return }
+            try { ports.audio.receive(packet) } catch (e: SocketTimeoutException) { continue } catch (e: Exception) { return }
+            if (CallProtection.isStun(buffer, packet.length)) continue
             val data = protection?.let { it.unprotectRtp(buffer.copyOf(packet.length)) ?: continue } ?: buffer.copyOf(packet.length)
             val rtp = RtpPacket.parse(data, data.size) ?: continue
-            if (control.state.value == TxState.HAS_PERMISSION) continue
+            if (control.state.value == TxState.HAS_PERMISSION || !mayReceive()) continue
             if (rtp.ssrc != ssrc) { ssrc = rtp.ssrc; jitter.reset() }
             val frames = try { AmrWb.unpack(rtp.payload, remote?.octetAligned == true) } catch (e: IllegalArgumentException) { continue }
             stats.audioReceived.incrementAndGet()
@@ -271,7 +313,9 @@ class VideoMediaSession(
         val videoTarget = InetSocketAddress(r.address, r.videoPort)
         var origin: Long? = null
         var lastOffset = -1L
-        val cam = video.capture(format) { picture ->
+        // A camera that cannot start (none on the device, or taken) does not end the transmission: the permission is held
+        // and its audio sent all the same (TS 24.581 §6.2.4.4.6: the user may send media once granted), the failure said.
+        val cam = try { video.capture(format) { picture ->
             // RTP time from the pictures' own capture times (90 kHz), strictly increasing: each picture its own timestamp.
             val first = origin ?: picture.presentationUs.also { origin = it }
             val offset = maxOf((picture.presentationUs - first) * 90 / 1000, lastOffset + 1)
@@ -291,14 +335,18 @@ class VideoMediaSession(
             }
             stats.record(stats.sent, sendingVideoSsrc, timestamp, picture.nals)
             stats.picturesSent.incrementAndGet()
+        } } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            onEvent("camera failed: ${e.message ?: e.javaClass.simpleName}; audio only")
+            null
         }
         capture = cam
-        cam.requestKeyFrame()
+        cam?.requestKeyFrame()
         onEvent("transmitting: audio ssrc %08x, video ssrc %08x".format(audioSsrc, videoSsrc))
         if (!r.transmissionControl) {
             // Two-way video: nobody holds the transmission, so the server relays no audio (TS 24.281 §10.2
             // without transmission control); the camera runs until the call ends.
-            try { kotlinx.coroutines.awaitCancellation() } finally { cam.close(); capture = null }
+            try { kotlinx.coroutines.awaitCancellation() } finally { cam?.close(); capture = null }
         }
         val source = audio.source()
         // TS 26.179 §4.1.3: the configured mode within the peer's mode-set.
@@ -325,7 +373,7 @@ class VideoMediaSession(
             }
         } finally {
             source.close(); encoder.close()
-            cam.close(); capture = null
+            cam?.close(); capture = null
             // The next transmission goes on from here (a second after this one's last picture): RTP time keeps increasing
             // for the SSRC (RFC 3550 section 5.1), so a receiver does not see the next transmission start in the past.
             videoTsBase = (videoTsBase + maxOf(lastOffset, 0L) + 90_000) and 0xffffffffL
@@ -343,12 +391,23 @@ class VideoMediaSession(
     override fun rejected(cause: Int?, text: String?) { events?.rejected(cause, text) }
     override fun revoked(cause: Int?) { events?.revoked(cause) }
     override fun requestFailed() { events?.requestFailed() }
-    override fun reception(receiving: Boolean, rejectCause: Int?) { events?.reception(receiving, rejectCause) }
+    override fun reception(receiving: Boolean, rejectCause: Int?) {
+        // §6.2.5.5.5 step 4: the buffered media are discarded (the video has no playout buffer).
+        if (!receiving) jitter.reset()
+        events?.reception(receiving, rejectCause)
+    }
+    override fun receptionOverridden() { events?.receptionOverridden() }
     override fun remoteResult(start: Boolean, done: Boolean?) { events?.remoteResult(start, done) }
+    override fun queued(position: Int?) { events?.queued(position) }
+    override fun timeout(what: String) { events?.timeout(what) }
+    override fun ended(byServer: Boolean) { events?.ended(byServer) }
+    override fun endNotified(user: String?) { events?.endNotified(user) }
 
     companion object {
         /** Pictures of more packets than this are paced. */
         const val PACING_THRESHOLD = 4
+        /** How long [stop] waits for the readers of ports that stay open. */
+        const val STOP_TIMEOUT_MS = 2_000L
     }
 
     suspend fun stop() {
@@ -358,6 +417,9 @@ class VideoMediaSession(
         jobs.forEach { it.cancel() }
         runCatching { capture?.close() }
         runCatching { renderer?.close() }; renderer = null
-        ports.close()
+        if (!keepPorts) ports.close()
+        else withTimeoutOrNull(STOP_TIMEOUT_MS) {
+            (jobs + listOfNotNull(transmitting)).forEach { it.join() }
+        }
     }
 }

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcptt
@@ -20,9 +20,9 @@ class FunctionalAliasTest {
         // TS 24.379 §9A.2.1.2 step 6, syntax of §9A.3.1.2.
         val xml = FunctionalAliasPidf.request("sip:alice.mcptt@mcx.test", "urn:uuid:1", listOf(dispatcher), takeOver = true, publishId = "p1")
         assertEquals("<?xml version=\"1.0\" encoding=\"UTF-8\"?><presence xmlns=\"urn:ietf:params:xml:ns:pidf\" " +
-            "xmlns:fa=\"urn:3gpp:ns:mcpttPresInfoFA:1.0\" entity=\"sip:alice.mcptt@mcx.test\"><fa:p-id-fa>p1</fa:p-id-fa>" +
+            "xmlns:fa=\"urn:3gpp:ns:mcpttPresInfoFA:1.0\" entity=\"sip:alice.mcptt@mcx.test\">" +
             "<tuple id=\"urn:uuid:1\"><status><fa:functionalAlias functionalAliasID=\"$dispatcher\"/><fa:take-over>true</fa:take-over>" +
-            "</status></tuple></presence>", xml)
+            "</status></tuple><fa:p-id-fa>p1</fa:p-id-fa></presence>", xml)
         assertTrue("<fa:take-over>" !in FunctionalAliasPidf.request("sip:a@x", "c", listOf(dispatcher), takeOver = false))
     }
 
@@ -58,7 +58,7 @@ class FunctionalAliasTest {
 
     @Test
     fun readsTheServersStatusNotification() {
-        // The server's per-user notification (openmcx-server functional_alias_status_xml).
+        // The server's per-user notification (openmcs-server functional_alias_status_xml).
         val status = FunctionalAliasPidf.parseStatus("<?xml version=\"1.0\"?><presence xmlns=\"urn:ietf:params:xml:ns:pidf\" " +
             "xmlns:fa=\"urn:3gpp:ns:mcpttPresInfoFA:1.0\" entity=\"sip:bob.mcptt@mcx.test\"><fa:p-id-fa>p2</fa:p-id-fa>" +
             "<tuple id=\"urn:uuid:2\"><status><fa:functionalAlias functionalAliasID=\"$dispatcher\" status=\"take-over-possible\"/>" +
@@ -148,6 +148,44 @@ class FunctionalAliasTest {
         assertEquals(setOf(dispatcher), wanted)
     }
 
+    /**
+     * The alias chosen for use while its activation is awaited (TS 37.579-7 6.2.14: "use" right after "activate"): kept
+     * as pending, presented once a NOTIFY lists it active; a NOTIFY of the subscription that does not answer the change
+     * keeps it pending; the answer that refuses it drops it. An alias neither active nor being activated is refused.
+     */
+    @Test
+    fun anAliasChosenWhileBeingActivatedIsUsedOnceActive() {
+        val medic = "sip:medic.alias@mcx.test"
+        val idle = FunctionalAliasState(available = listOf(dispatcher, medic))
+        assertNull(FunctionalAliasRules.use(idle, dispatcher, activating = false))
+        val chosen = FunctionalAliasRules.use(idle, dispatcher, activating = true)!!
+        assertEquals(dispatcher, chosen.pendingUse)
+        assertNull(chosen.inUse)
+        val change = FunctionalAliasRules.Change("activate", listOf(dispatcher), "p1")
+        // The subscription's first NOTIFY (no <p-id-fa> of this change) lists nothing yet: still awaited.
+        val first = FunctionalAliasRules.notified(chosen, status(null), change, mutableSetOf(), awaiting = setOf(dispatcher)).state
+        assertEquals(dispatcher, first.pendingUse)
+        assertNull(first.inUse)
+        // `activating`: still awaited, also without the change.
+        val activating = FunctionalAliasRules.notified(first, status(null, dispatcher to "activating"), change, mutableSetOf()).state
+        assertEquals(dispatcher, activating.pendingUse)
+        // The answer: active, and now in use.
+        val active = FunctionalAliasRules.notified(activating, status("p1", dispatcher to "activated"), change, mutableSetOf(), awaiting = setOf(dispatcher)).state
+        assertEquals(dispatcher, active.inUse)
+        assertNull(active.pendingUse)
+        // An alias already active is in use at once.
+        assertEquals(medic, FunctionalAliasRules.use(active.copy(active = setOf(dispatcher, medic)), medic, activating = false)!!.inUse)
+        // An answer refusing it drops the choice.
+        val refused = FunctionalAliasRules.notified(chosen, status("p1"), change, mutableSetOf(), awaiting = setOf(dispatcher)).state
+        assertNull(refused.pendingUse)
+        assertNull(refused.inUse)
+        assertEquals(mapOf(dispatcher to "refused"), refused.lastOutcomes)
+        // Choosing none clears both.
+        val none = FunctionalAliasRules.use(chosen, null, false)!!
+        assertNull(none.pendingUse)
+        assertNull(none.inUse)
+    }
+
     @Test
     fun aDeactivationOutcome() {
         val result = FunctionalAliasRules.notified(FunctionalAliasState(active = setOf(dispatcher)), status("p3"),
@@ -179,13 +217,34 @@ class FunctionalAliasTest {
             "<mcdataURI>$dispatcher</mcdataURI></functional-alias-URI></anyExt>"))
         assertEquals(true, McdataInfo.parse(sds).callToFunctionalAlias)
         assertEquals(dispatcher, McdataInfo.parse(sds).functionalAlias)
-        // TS 24.281 §20.2.1.3 step 2: <req-type> in <anyExt>; the aliases of a call.
+        // TS 24.281 §20.2.1.3 step 2: <req-type> in <anyExt>, of contentType (annex F.1.2); read in either form.
         val video = McvideoInfo(requestUri = "sip:a.mcvideo@x", reqType = "functional-alias-status-determination").encode()
-        assertTrue(video.contains("<anyExt><req-type>functional-alias-status-determination</req-type></anyExt>"))
+        assertTrue(video.contains("<anyExt><req-type type=\"Normal\"><mcvideoString>functional-alias-status-determination</mcvideoString></req-type></anyExt>"))
+        assertEquals("functional-alias-status-determination", McvideoInfo.parse(video).reqType)
+        assertEquals("functional-alias-status-determination",
+            McvideoInfo.parse(video.replace("<req-type type=\"Normal\"><mcvideoString>functional-alias-status-determination</mcvideoString></req-type>",
+                "<req-type>functional-alias-status-determination</req-type>")).reqType)
         val call = McvideoInfo.parse(McvideoInfo(sessionType = "private", functionalAlias = dispatcher, calledFunctionalAlias = "sip:b@x",
             callToFunctionalAlias = true).encode())
         assertEquals(dispatcher, call.functionalAlias)
         assertEquals("sip:b@x", call.calledFunctionalAlias)
         assertEquals(true, call.callToFunctionalAlias)
+    }
+
+    /**
+     * TS 24.379 §10.1.1.2.1.1 14) e), §10.1.2.2.1.1 13) e) (group calls, as §11.1.1.2.1.1 14) c) for private ones): the
+     * alias the user uses goes in <functional-alias-URI> while the server has it active; none when it is not active,
+     * when none is chosen, or for an ambient listening call.
+     */
+    @Test
+    fun theAliasPresentedOnCalls() {
+        val using = FunctionalAliasState(active = setOf(dispatcher), inUse = dispatcher)
+        assertEquals(dispatcher, FunctionalAliasRules.presented(using))
+        assertNull(FunctionalAliasRules.presented(using, ambientType = "local-init"))
+        assertNull(FunctionalAliasRules.presented(using.copy(active = emptySet())))
+        assertNull(FunctionalAliasRules.presented(FunctionalAliasState(active = setOf(dispatcher))))
+        val invite = McpttInfo(sessionType = "prearranged", requestUri = "sip:operations@mcx.test",
+            functionalAlias = FunctionalAliasRules.presented(using)).encode()
+        assertTrue(invite, "<anyExt><functional-alias-URI type=\"Normal\"><mcpttURI>$dispatcher</mcpttURI></functional-alias-URI></anyExt>" in invite)
     }
 }

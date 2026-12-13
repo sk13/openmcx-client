@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.client
@@ -15,7 +15,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -38,9 +40,12 @@ import org.openmcx.client.idms.IdmsClient
 import org.openmcx.client.idms.IdmsRefused
 import org.openmcx.client.security.UserTransportKeys
 import org.openmcx.client.security.KeyClient
+import org.openmcx.client.security.KeyError
 import org.openmcx.client.security.KeyMessage
+import org.openmcx.client.security.Mikey
 import org.openmcx.client.idms.LoopbackRedirect
 import org.openmcx.client.idms.Tokens
+import org.openmcx.client.mcdata.IpConn
 import org.openmcx.client.mcdata.McdataInfo
 import org.openmcx.client.mcptt.FunctionalAliasPidf
 import org.openmcx.client.mcptt.FunctionalAliasRules
@@ -67,6 +72,7 @@ object Icsi {
     const val MCDATA = "urn:urn-7:3gpp-service.ims.icsi.mcdata"
     const val MCDATA_SDS = "urn:urn-7:3gpp-service.ims.icsi.mcdata.sds"
     const val MCDATA_FD = "urn:urn-7:3gpp-service.ims.icsi.mcdata.fd"
+    const val MCDATA_IPCONN = IpConn.ICSI
     const val MCVIDEO = "urn:urn-7:3gpp-service.ims.icsi.mcvideo"
 
     /** An ICSI as a feature tag value: percent-encoded with upper-case hex, as the servers match it. */
@@ -75,6 +81,26 @@ object Icsi {
     val mcpttContactTags = ";+g.3gpp.mcptt;+g.3gpp.icsi-ref=\"${encoded(MCPTT)}\""
     val mcvideoContactTags = ";+g.3gpp.mcvideo;+g.3gpp.icsi-ref=\"${encoded(MCVIDEO)}\""
     val mcdataContactTags = ";+g.3gpp.mcdata.sds;+g.3gpp.mcdata.fd;+g.3gpp.icsi-ref=\"${encoded(MCDATA)},${encoded(MCDATA_SDS)},${encoded(MCDATA_FD)}\""
+}
+
+/**
+ * The REGISTER Contact's header field parameters after the URI, but the RFC 3840 media feature tags: +sip.instance,
+ * reg-id, then the tag of each MC service and sub-service [config] enables and one g.3gpp.icsi-ref with their ICSIs.
+ * TS 24.379 §7.2.1: the MCPTT tag and ICSI. TS 24.282 §7.2.1 with MCData: 1) the MCData ICSI; 2) SDS and 3) FD, which
+ * every configured MCData client serves; 4) IPCONN when `mcdata.ipconn.address` is set (§20.2.0a step 1; without an
+ * address the client refuses every IP connectivity session, §20.2.2). TS 24.281 §7.2.1: the MCVideo tag and ICSI.
+ */
+fun registerContactParams(config: ClientConfig): String {
+    val tags = mutableListOf("+g.3gpp.mcptt")
+    val icsis = mutableListOf(Icsi.MCPTT)
+    config.mcdata?.let { mcdata ->
+        tags += listOf("+g.3gpp.mcdata.sds", "+g.3gpp.mcdata.fd")
+        icsis += listOf(Icsi.MCDATA, Icsi.MCDATA_SDS, Icsi.MCDATA_FD)
+        if (!mcdata.ipconnAddress.isNullOrEmpty()) { tags += IpConn.FEATURE; icsis += Icsi.MCDATA_IPCONN }
+    }
+    if (config.mcvideo != null) { tags += "+g.3gpp.mcvideo"; icsis += Icsi.MCVIDEO }
+    return ";+sip.instance=\"<${config.clientId}>\";reg-id=1;" + tags.joinToString(";") +
+        ";+g.3gpp.icsi-ref=\"" + icsis.joinToString(",") { Icsi.encoded(it) } + "\""
 }
 
 /**
@@ -106,6 +132,12 @@ interface ServiceHandler {
     suspend fun flowLost() {}
     /** The user logs off (TS 24.379 §7.2.1A step 4): end the service's calls while the flow is still up. */
     suspend fun logOff() {}
+    /**
+     * The CSK of [service] changed (a key download, TS 33.180 clause 9.2.1.4, or this client's upload of a new one in a
+     * service authorisation, TS 24.379 clause 7.2.2 step 3): the floor or transmission control of the service's calls in
+     * progress goes on under [csk] ([org.openmcx.client.mcvideo.CallProtection.rekeyControl]).
+     */
+    fun cskChanged(service: McService, csk: KeyMessage) {}
 }
 
 /**
@@ -114,7 +146,11 @@ interface ServiceHandler {
  * the epoch) is when the client tries it again on the same registration.
  */
 data class ServiceState(val authorised: Boolean = false, val affiliations: Map<String, String> = emptyMap(),
-    val refused: String? = null, val nextRetryAt: Long? = null)
+    val refused: String? = null, val nextRetryAt: Long? = null,
+    /** Successful service authorisations, so each new one (a new registration's) can be followed (pre-established sessions). */
+    val authorisations: Int = 0,
+    /** The last authorisation was by REGISTER (TS 24.379 §7.2.1, `mcptt.authorise_by_register`), not by PUBLISH (§7.2.2). */
+    val byRegister: Boolean = false)
 
 /** What the client reports: its start-up phase and the state of each service. */
 data class ClientStatus(
@@ -212,7 +248,8 @@ class McxClient(
                 "video".takeIf { config.mcvideo != null }),
             if (config.security == null) emptyList()
             else listOfNotNull("ptt".takeIf { config.mcptt != null }, "data".takeIf { config.mcdata != null },
-                "video".takeIf { config.mcvideo != null })),
+                "video".takeIf { config.mcvideo != null }),
+            location = config.lms != null),
         clock = clock, endpoints = config.idms.endpoints)
 
     /**
@@ -223,9 +260,25 @@ class McxClient(
     private val keyClients = java.util.concurrent.ConcurrentHashMap<McService, KeyClient>()
     private val csks = java.util.concurrent.ConcurrentHashMap<McService, KeyMessage>()
     private val cskUploads = java.util.concurrent.ConcurrentHashMap<McService, String>()
+    /**
+     * TS 24.379 clause 7.2.2 step 3 (TS 24.281 likewise): the CSK that the upload in a renewed service authorisation
+     * replaces, until the server answers it: still accepted for received XML (the server's requests protected under it
+     * before it held the new CSK can arrive after the upload went out), never used to send. A key download (TS 33.180
+     * clause 9.2.1.4) puts the CSK it replaces here likewise. As the Linux client's csk_replaced_. The MCData one (TS
+     * 24.282 clause 7.2.2 step 3) stays a little longer after the server's 200 (OK), until [cskReplacedUntil] (Unix
+     * seconds, [ClientRules.replacedCskAccepted]), also for MCData signalling: an MSRP SEND of the server is not ordered
+     * with its SIP response.
+     */
+    private val cskReplaced = java.util.concurrent.ConcurrentHashMap<McService, KeyMessage>()
+    private val cskReplacedUntil = java.util.concurrent.ConcurrentHashMap<McService, Long>()
+    /** When the client's own CSK renewal ([renewDueCsks]) may be tried again after a failure, Unix seconds. */
+    @Volatile private var cskRenewalRetryAt = 0L
 
     fun keysOf(service: McService): KeyClient? = keyClients[service]
     fun cskOf(service: McService): KeyMessage? = csks[service]
+    /** The CSK of [service] a renewal's upload or a key download replaced, while it is still accepted ([cskReplaced]). */
+    fun replacedCskOf(service: McService): KeyMessage? =
+        cskReplaced[service]?.takeIf { ClientRules.replacedCskAccepted(cskReplacedUntil[service], clock()) }
     val videoKeys: KeyClient? get() = keyClients[McService.MCVIDEO]
     val videoCsk: KeyMessage? get() = csks[McService.MCVIDEO]
 
@@ -263,15 +316,23 @@ class McxClient(
      * CSK, and MCData signalling under the MCData CSK, on every message the user agent sends and receives.
      */
     val protection = SignallingProtection(config, { serviceProtection[it] }, { csks[it] },
-        { csks[it] != null && cskUploads[it] == null }, clock)
+        // A renewal's upload (a replaced CSK) does not stop XML protection: the new CSK protects what is sent from now on.
+        { csks[it] != null && (cskUploads[it] == null || cskReplaced[it] != null) }, clock, { replacedCskOf(it) })
 
     /** The GMKs of the MCPTT groups (the MCPTT service's, TS 33.180 clause 5.7), which also protect MCData payloads. */
     @Volatile var mcpttGroupKeys: org.openmcx.client.security.GroupKeys? = null
 
+    /**
+     * The GMK of a group, subscribed to (TS 24.481 §6.3.13.2.1) unless held or subscribed already, and awaited: the MCPTT
+     * service's, which holds the GMKs MCData payloads use too (the preconfigured group of an MCData ad hoc group, TS 24.282
+     * §24.1).
+     */
+    @Volatile var mcpttGroupKeyFetch: (suspend (String) -> org.openmcx.client.security.KeyMessage)? = null
+
     /** MCData payload protection (TS 24.282 clause 6.6.3, TS 33.180 clause 8.5), when MCData is configured. */
     val mcdataProtection: org.openmcx.client.mcdata.McdataProtection? = config.mcdata?.let {
         org.openmcx.client.mcdata.McdataProtection(it, config.security?.wireProfile, { keyClients[McService.MCDATA] },
-            { mcpttGroupKeys }, clock)
+            { mcpttGroupKeys }, clock, { group -> mcpttGroupKeyFetch?.invoke(group) })
     }
 
     private suspend fun provisionKeys(service: McService, token: String) {
@@ -286,16 +347,58 @@ class McxClient(
         keys.provision(token)
         if (csks[service] == null && uploadsCsk(service)) {
             val (csk, upload) = keys.makeCsk(psi(service))
-            csks[service] = csk; cskUploads[service] = upload
+            cskUploads[service] = upload
+            useCsk(service, csk)
             event("${service.name} keys: KMS ${security.kmsUri}, CSK %08x".format(csk.csbId) +
                 if (keys.signedExchange) ", signed KMS exchange" else "")
         }
     }
 
-    /** The CSKs go (TS 33.180 9.2.1: a new one with the next service authorisation). */
-    private fun dropCsks() { csks.clear(); cskUploads.clear() }
+    /**
+     * TS 24.379, TS 24.281 and TS 24.282 clause 7.2.2 step 3 and clause 7.2.1: each service authorisation, the renewals
+     * with a renewed access token as well, carries "an application/mikey MIME body with the CSK" when confidentiality or
+     * integrity protection is enabled (the MCPTT and MCVideo services keyed, [keyed]; MCData as [uploadsCsk]). TS 33.180 clause 9.2.1.2: the
+     * client generates the CSK; a new one each time (an I_MESSAGE is accepted once, RFC 3830 section 5.4, and the server
+     * refuses a CSK-ID it holds), one that outlives [outliveUnix] (the Expiry time of the CSK it replaces,
+     * [KeyClient.makeCsk]). The new CSK protects what is sent from now on, the renewal request included, and
+     * the floor or transmission control of the calls in progress goes on under it ([useCsk]); the CSK it replaces is
+     * still accepted for received XML until the server answers ([cskReplaced]). As the Linux client's new_csk_upload
+     * and, for MCData, its mcdata_authorize.
+     */
+    private suspend fun renewalCsk(service: McService, outliveUnix: Long) {
+        val keys = keyClients[service] ?: return
+        val (csk, upload) = keys.makeCsk(psi(service), outliveUnix)
+        csks[service]?.let { cskReplaced[service] = it }
+        cskReplacedUntil.remove(service)
+        cskUploads[service] = upload
+        useCsk(service, csk)
+        event("${service.name} new CSK %08x with the service authorisation".format(csk.csbId))
+    }
 
-    private val documents = DocumentClient(http, config.cms, config.gms)
+    /**
+     * [csk] becomes the CSK of [service], for the XML and floor or transmission control protection sent from now on
+     * (TS 33.180 clause 9.2.1.4: "use the new CSK for uplink signaling"); the calls in progress go on under it
+     * ([ServiceHandler.cskChanged], RFC 3711 section 3.4).
+     */
+    private fun useCsk(service: McService, csk: KeyMessage) {
+        csks[service] = csk
+        handlers.forEach { runCatching { it.cskChanged(service, csk) } }
+    }
+
+    /** The CSKs go (TS 33.180 9.2.1: a new one with the next service authorisation). */
+    private fun dropCsks() { csks.clear(); cskUploads.clear(); cskReplaced.clear(); cskReplacedUntil.clear() }
+
+    /**
+     * The server answered the service authorisation of [service]: the CSK its upload replaced is no longer accepted for
+     * received XML; the MCData one, after a success, for [ClientRules.CSK_REPLACED_GRACE_S] more ([cskReplacedUntil]).
+     */
+    private fun authorisationAnswered(service: McService, success: Boolean) {
+        if (success && service == McService.MCDATA && cskReplaced[service] != null)
+            cskReplacedUntil[service] = clock() + ClientRules.CSK_REPLACED_GRACE_S
+        else { cskReplaced.remove(service); cskReplacedUntil.remove(service) }
+    }
+
+    internal val documents = DocumentClient(http, config.cms, config.gms)
 
     @Volatile var tokens: Tokens? = null
         internal set // set by the module's tests too
@@ -305,14 +408,70 @@ class McxClient(
     /** The signalling protection (confidentiality, integrity) of each service configuration document read. */
     @Volatile var serviceProtection: Map<String, Pair<Boolean, Boolean>> = emptyMap()
         internal set // set by the module's tests too
+    /**
+     * TS 24.484 §10.4.2.1 item 2: the `<tx-and-rx-control>` limits of the MCData service configuration document (null
+     * until it is read: the provisioning's signalling-plane limit applies meanwhile).
+     */
+    @Volatile var mcdataTxLimits: org.openmcx.client.mcdata.McdataTxLimits? = null
+        internal set // set by the module's tests too
+    /** TS 24.484 §10.3: the MCData user profile read at the login (null: not read, the server then decides). */
+    @Volatile var mcdataProfile: org.openmcx.client.mcdata.McdataProfile? = null
+        internal set // set by the module's tests too
+    /**
+     * TS 24.282 §16.2.1.1 p3: the group of this client's most recent MCData group communication or affiliation request since
+     * it last acquired the MCData service; null: none.
+     */
+    @Volatile var mcdataLastGroup: String? = null
+        internal set
+    /** TS 24.282 §24.2.2.1.1 p1: whether the MCData service configuration allows ad hoc group communications (null: not read). */
+    @Volatile var mcdataAdhocSupported: Boolean? = null
+        internal set
     /** The MCPTT service configuration has a floor request queue (TS 24.484 §8.4.2.1 `<floor-control-queue>`). */
     @Volatile var mcpttFloorQueue: Boolean = false
         private set
+    /** TS 24.379 §17.2.2.1.1 p1: whether the MCPTT service configuration allows ad hoc group calls (null: not read). */
+    @Volatile var mcpttAdhocSupported: Boolean? = null
+
+    /**
+     * TS 24.379 §17.2.2.1.1 p1 (§17.2.5.1.1, the rejoin, follows it; §17.2.2.2.1 p1 over the session): whether ad hoc
+     * group calls are allowed, from the MCPTT service configuration read at login, else read now; one that cannot be
+     * read allows none (as the Linux client, and this client's MCVideo).
+     */
+    suspend fun mcpttAdhocSupport(): Boolean {
+        if (mcpttAdhocSupported == null) tokens?.accessToken?.let { readServiceConfiguration("mcptt", it) }
+        return mcpttAdhocSupported ?: false
+    }
     /** The GMS group documents fetched at login, by group ID. */
     @Volatile var groupDocuments: Map<String, GroupDocument> = emptyMap()
         private set
 
     val handlers = mutableListOf<ServiceHandler>()
+
+    /**
+     * The MCPTT service settings and the affiliation procedures towards other users (TS 24.379 §7.2.3, §7.2.4,
+     * §9.2.1.2 to §9.2.1.6); null without MCPTT.
+     */
+    val procedures: ServiceProcedures? by lazy { config.mcptt?.let { ServiceProcedures(this, McService.MCPTT) } }
+
+    /**
+     * The same procedures of MCVideo (TS 24.281 §7.2.3, §7.2.4, §8.2.1.2 to §8.2.1.6), another instance with the
+     * mcvideo-info, the MCVideo PSI and the MCVideo affiliation command; null without MCVideo.
+     */
+    val videoProcedures: ServiceProcedures? by lazy { config.mcvideo?.let { ServiceProcedures(this, McService.MCVIDEO) } }
+
+    /** Those of MCData the client has: the subscription to a group's dynamic data (TS 24.282 §8.2.7); null without MCData. */
+    val dataProcedures: ServiceProcedures? by lazy { config.mcdata?.let { ServiceProcedures(this, McService.MCDATA) } }
+
+    /** The procedures of [service], when it has them all (MCPTT and MCVideo). */
+    fun proceduresOf(service: McService): ServiceProcedures? = when (service) {
+        McService.MCPTT -> procedures; McService.MCVIDEO -> videoProcedures; McService.MCDATA -> null
+    }
+
+    private val allProcedures: List<ServiceProcedures> get() = listOfNotNull(procedures, videoProcedures, dataProcedures)
+    /** Location based functional aliases and rules based affiliation (TS 24.379 §9A.2.1.4, §9.2.1.7; TS 24.282 §22.2.1.4, §8.2.6.2). */
+    val locationRules: LocationRuleProcedures by lazy { LocationRuleProcedures(this) }
+    /** The SEAL location management client (TS 24.545), reporting the position the location rules last had. */
+    val seal: SealLocationClient by lazy { SealLocationClient(this, http, config.lms) { locationRules.position } }
     private var registration: SipRequest? = null
     /** The IMS AKA registration of this life of the client, when it registered with IMS AKA. */
     @Volatile var imsAka: ImsAkaRegistrar? = null
@@ -374,6 +533,8 @@ class McxClient(
         @Volatile var wanted: Set<String>? = null
         /** Aliases the user asked to take over that the server has not offered yet (§9A.2.1.2 step 6 d, NOTE 4). */
         val takeOverWanted: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        /** One status subscription at a time: the one after the service authorisation, or a change asked for first. */
+        val subscribing = kotlinx.coroutines.sync.Mutex()
     }
     private val aliasChannels: Map<McService, AliasChannel> = buildMap {
         config.mcptt?.let { put(McService.MCPTT, AliasChannel(McService.MCPTT, it.functionalAliases.ifEmpty { knownAliases })) }
@@ -398,6 +559,7 @@ class McxClient(
 
     /** Start and keep the client up: on any failure, back off and start again. */
     fun start() {
+        locationRules.start()
         scope.launch {
             var backoff = config.recovery.firstRetryMs
             while (isActive) {
@@ -424,6 +586,7 @@ class McxClient(
                     // goes with its flow (a start-up that failed after the registration left it in place).
                     regCancel()
                     dropDocumentSubscriptions()
+                    allProcedures.forEach { it.drop() }
                     // Back off, unless told to reconnect now (a new network, or the user's Retry now).
                     if (!reconnectNow.isCompleted) withTimeoutOrNull(backoff) { reconnectNow.await() }
                     backoff = nextBackoff(backoff)
@@ -498,6 +661,7 @@ class McxClient(
         housekeeping?.cancel()
         setPhase("logging-off")
         handlers.forEach { runCatching { it.logOff() } }
+        allProcedures.forEach { runCatching { it.logOff() } }
         for (channel in aliasChannels.values) {
             channel.request?.callId?.let(endingSubscriptions::add)
             channel.dialog?.let { unsubscribe(it, channel.service, FunctionalAliasPidf.CONTENT_TYPE) }
@@ -512,7 +676,13 @@ class McxClient(
         endDocumentSubscriptions(send = true)
         val answers = mutableMapOf<String, Int>()
         for (service in listOf(McService.MCVIDEO, McService.MCDATA, McService.MCPTT)) {
-            val etag = authEtags.remove(service) ?: continue
+            val etag = authEtags.remove(service)
+            if (etag == null) {
+                // Authorised by REGISTER with no publication (MCData, §7.2.1): the de-registration below is its log-off
+                // (the SIP core's third-party REGISTER with Expires 0, TS 24.282 §7.3.2).
+                if (serviceState(service).byRegister) updateService(service) { ServiceState() }
+                continue
+            }
             val request = ua.newRequest("PUBLISH", psi(service), NameAddr(psi(service)))
             request.headers.add("P-Preferred-Service", icsi(service)).add("Event", "poc-settings")
                 .add("Expires", "0").add("SIP-If-Match", etag)
@@ -567,24 +737,43 @@ class McxClient(
     /** The protection of the SIP flow's own connection (e.g. "TLS 1.3"), null without one or for plain TCP. */
     val sipConnectionSecurity: String? get() = ua.flow?.connection?.security
 
-    /** Run a refresh now instead of at its timer: `register`, `subscription` or `token`. */
+    /**
+     * Run a refresh now instead of at its timer: `register`, `subscription` (MCPTT's own affiliation subscription),
+     * `video-subscription` (MCVideo's, TS 24.281 §8.2.1.3) or `token`.
+     */
     suspend fun refreshNow(what: String) {
         when (what) {
             "register" -> register(registerExpires())
             "subscription" -> refreshSubscription(McService.MCPTT)
-            "token" -> renewToken()
-            else -> throw IllegalArgumentException("refresh register|subscription|token")
+            "video-subscription" -> refreshSubscription(McService.MCVIDEO)
+            "token" -> renewToken(throwServiceFailure = true)
+            else -> throw IllegalArgumentException("refresh register|subscription|video-subscription|token")
         }
         setPhase("ready")
     }
 
-    private suspend fun renewToken() {
+    /**
+     * The access token renewed, then the authorised services' authorisations with it. A service's failed renewal is
+     * thrown with [throwServiceFailure] (the debug command), else reported in the last error: the housekeeping goes on.
+     */
+    private suspend fun renewToken(throwServiceFailure: Boolean = false) {
         event("renewing the access token")
         refreshTokens()
-        // A refused service is not authorised again here: its retry ([retryService]) takes the new token.
-        if (config.mcptt != null && _status.value.mcptt.authorised) authorise(McService.MCPTT)
-        if (config.mcdata != null && _status.value.mcdata.authorised) authorise(McService.MCDATA)
-        if (config.mcvideo != null && _status.value.mcvideo.authorised) authorise(McService.MCVIDEO)
+        // A refused service is not authorised again here: its retry ([retryService]) takes the new token. One service's
+        // failure does not keep the others from their renewal (each with a new CSK); the first is thrown.
+        var failure: Exception? = null
+        for (service in listOf(McService.MCPTT, McService.MCDATA, McService.MCVIDEO)) {
+            if (!serviceState(service).authorised) continue
+            try {
+                authorise(service)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                event("${service.name} service authorisation renewal failed: ${e.message}")
+                if (failure == null) failure = IllegalStateException("${service.name} service authorisation renewal: ${e.message}", e)
+            }
+        }
+        failure?.let { if (throwServiceFailure) throw it else _status.update { s -> s.copy(lastError = it.message) } }
     }
 
     private suspend fun refreshTokens() {
@@ -654,9 +843,9 @@ class McxClient(
         authenticateUser(lifeline)
         if (documentsOnNotify()) configureFromNotify(lifeline)
         try {
-            config.mcptt?.let { bringUp(McService.MCPTT, it.groups.ifEmpty { profile?.groups ?: emptyList() }, lifeline) }
+            config.mcptt?.let { bringUp(McService.MCPTT, wantedGroups(McService.MCPTT), lifeline) }
             config.mcdata?.let { bringUp(McService.MCDATA, it.groups, lifeline) }
-            config.mcvideo?.let { bringUp(McService.MCVIDEO, it.groups, lifeline) }
+            config.mcvideo?.let { bringUp(McService.MCVIDEO, wantedGroups(McService.MCVIDEO), lifeline) }
             servicesSettled()
             _status.update { it.copy(offlineSince = null, nextRetryAt = null) }
             housekeeping?.cancel()
@@ -674,6 +863,7 @@ class McxClient(
         regCancel()
         dropDocumentSubscriptions()
         subscriptions.clear()
+        allProcedures.forEach { it.drop() }
         handlers.forEach { runCatching { it.flowLost() } }
         throw IllegalStateException("flow closed: ${cause?.message ?: "locally"}")
     }
@@ -762,6 +952,7 @@ class McxClient(
         // configuration document; without them, emergency and imminent peril requests cannot be made.
         for (service in listOfNotNull("mcptt".takeIf { config.mcptt != null && !onNotify }, "mcvideo".takeIf { config.mcvideo != null },
                 "mcdata".takeIf { config.mcdata != null })) readServiceConfiguration(service, t.accessToken)
+        config.mcdata?.let { readMcdataProfile(it.userId, t.accessToken) }
         val subscribedGroups = if (onNotify && groupDocumentsSubscribed()) config.mcptt?.groups.orEmpty().toSet() else emptySet()
         for (group in ((config.mcptt?.groups ?: emptyList()) + (config.mcdata?.groups ?: emptyList())).distinct() - subscribedGroups)
             readGroupDocument(group, t.accessToken)
@@ -782,12 +973,28 @@ class McxClient(
             .onFailure { event("user profile: ${it.message}") }
     }
 
+    /** TS 24.484 §10.3.1A: the MCData user profile, for TS 24.282 §6.2.8.1.6 to §6.2.8.3.1; one of another user is not taken. */
+    internal suspend fun readMcdataProfile(userId: String, token: String) {
+        mcdataProfile = runCatching {
+            org.openmcx.client.mcdata.McdataProfile.parse(documents.serviceProfile("mcdata", userId, config.mcptt?.profileIndex ?: 1, token))
+                .also { check(it.userId == null || it.userId == userId) { "profile of ${it.userId}" } }
+        }.onFailure { event("MCData user profile: ${it.message}") }.getOrNull()
+    }
+
+    /** A CMS document by its path under the XCAP root, with the current access token (the MCVideo user profile). */
+    suspend fun cmsDocument(path: String): String =
+        documents.cmsDocument(path, tokens?.accessToken ?: throw IllegalStateException("not logged in"))
+
     /** A service configuration document: the floor queue (MCPTT), signalling protection, Resource-Priority values. */
     private suspend fun readServiceConfiguration(service: String, token: String) {
         runCatching { documents.serviceConfiguration(service, token) }
             .mapCatching { text ->
+                if (service == "mcptt") mcpttAdhocSupported = ServiceConfig.adhocSupport(text)
                 if (service == "mcptt") mcpttFloorQueue = ServiceConfig.floorQueue(text)
                 serviceProtection = serviceProtection + (service to ServiceConfig.signallingProtection(text))
+                if (service == "mcdata") mcdataAdhocSupported = ServiceConfig.mcdataAdhocSupport(text)
+                if (service == "mcdata") mcdataTxLimits = runCatching { org.openmcx.client.mcdata.McdataTxLimits.parse(text) }
+                    .onFailure { event("service configuration mcdata: <tx-and-rx-control>: ${it.message}") }.getOrNull()
                 ServiceConfig.resourcePriorities(text)
             }
             .onSuccess { serviceResourcePriorities = serviceResourcePriorities + (service to it)
@@ -795,10 +1002,41 @@ class McxClient(
             .onFailure { event("service configuration $service: ${it.message}") }
     }
 
+    /**
+     * The group document of [group] as the GMS has it now (TS 24.481 §6.3.3), for the MCData transmission control of
+     * TS 24.282 §11.1, which a document changed since the login must govern; null when it cannot be read (the server then
+     * decides, as the Linux client).
+     */
+    suspend fun groupDocumentText(group: String): String? {
+        val token = tokens?.accessToken ?: return null
+        return runCatching { documents.groupText(group, token) }.onFailure { event("group $group: ${it.message}") }.getOrNull()
+    }
+
+    /** Read [group]'s document now (a regroup's preconfigured group, a temporary group: TS 24.379 §16.1, TS 24.481 §6.3.14). */
+    suspend fun refreshGroupDocument(group: String): GroupDocument? {
+        val token = tokens?.accessToken ?: return null
+        readGroupDocument(group, token)
+        return groupDocuments[group]
+    }
+
+    /** A request to this user's tree of the GMS (TS 24.481 §6.3.14.2, §6.3.15.2), with the access token. */
+    suspend fun gmsUserRequest(method: String, document: String, contentType: String? = null, body: ByteArray? = null) =
+        documents.gmsUserRequest(method, config.mcptt?.userId ?: throw IllegalStateException("MCPTT not provisioned"), document,
+            tokens?.accessToken ?: throw IllegalStateException("not signed in"), contentType, body)
+
+    /** Told of each group document read (MCPTT: the temporary group formed from the group, TS 24.380 §13.3.3 2. A)). */
+    @Volatile var groupDocumentRead: ((GroupDocument) -> Unit)? = null
+
+    /** The temporary group [uri] is torn down (TS 24.481 §6.3.15): no group document held says so any more. */
+    internal fun temporaryGroupRemoved(uri: String) {
+        groupDocuments = groupDocuments.mapValues { (_, d) -> if (uri in d.regroupedInto) d.copy(regroupedInto = d.regroupedInto - uri) else d }
+    }
+
     private suspend fun readGroupDocument(group: String, token: String) {
         runCatching { documents.group(group, token) }
             .onSuccess {
                 groupDocuments = groupDocuments + (group to it)
+                groupDocumentRead?.invoke(it)
                 event("group $group: services ${it.services.map { s -> s.substringAfterLast('.') }}")
             }
             .onFailure { event("group $group: ${it.message}") }
@@ -859,24 +1097,40 @@ class McxClient(
     /** The expiry a REGISTER asks for: TS 24.229 §5.1.1.2.1's 600 000 s with IMS AKA, else the configured one. */
     private fun registerExpires(): Int = if (imsAka != null) IMS_AKA_REGISTER_EXPIRES else config.sip.registerExpires
 
-    /** The Contact's header field parameters: +sip.instance, reg-id and the MC feature tags. */
-    private fun contactParams(): String =
-        ";+sip.instance=\"<${config.clientId}>\";reg-id=1;+g.3gpp.mcptt;+g.3gpp.mcdata.sds;" +
-            (if (config.mcdata != null) "+g.3gpp.mcdata.fd;" else "") +
-            (if (config.mcvideo != null) "+g.3gpp.mcvideo;" else "") +
-            "+g.3gpp.icsi-ref=\"${Icsi.encoded(Icsi.MCPTT)},${Icsi.encoded(Icsi.MCDATA)},${Icsi.encoded(Icsi.MCDATA_SDS)}" +
-            (if (config.mcdata != null) ",${Icsi.encoded(Icsi.MCDATA_FD)}" else "") +
-            (if (config.mcvideo != null) ",${Icsi.encoded(Icsi.MCVIDEO)}" else "") + "\""
+    /**
+     * The Contact's header field parameters: +sip.instance, reg-id and the MC feature tags (TS 24.379 §7.2.1, TS 24.281
+     * §7.2.1). TS 24.282 §7.2.1: an MCData client registers the MCData ICSI (1)) and, for each MCData service it
+     * supports, its tag and ICSI: SDS (2)) and FD (3)) whenever MCData is configured, IPCONN (4)) when the client has an
+     * IP connectivity address (`mcdata.ipconn.address`, §20.2.0a step 1; without one [IpconService] refuses every
+     * session). Without MCData none of them (NOTE 1). The same tags as the Linux client.
+     */
+    private fun contactParams(): String = registerContactParams(config)
 
     private suspend fun register(expires: Int): Int {
         setPhase("registering")
         imsAka?.let { aka ->
-            val granted = aka.register(expires)
+            val granted = registerLock.withLock { aka.register(expires) }
             registrationDurationS = granted.toLong()
             nextRegisterAt = clock() + RegEventRules.refreshDelayS(granted.toLong(), granted.toLong())
             event("registered with IMS AKA for $granted s, P-Associated-URI ${aka.associatedUris.joinToString(", ")}")
             return granted
         }
+        val (request, response) = sendRegister(expires, null)
+        if (!response.isSuccess) throw IllegalStateException("REGISTER: ${response.status} ${response.reason}")
+        return registered(request, response, expires)
+    }
+
+    /**
+     * One REGISTER at a time ([register], [deregister], the service authorisation by REGISTER): the reregistrations of the
+     * housekeeping and a service's retried authorisation share the registration's Call-ID and CSeq.
+     */
+    private val registerLock = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * A REGISTER on this client's registration (a new one when there is none): RFC 3261 §10.2.4 the same Call-ID, the
+     * next CSeq; with [parts] as its body (TS 24.379, TS 24.281, TS 24.282 §7.2.1: the service authorisation).
+     */
+    private suspend fun sendRegister(expires: Int, parts: List<Part>?): Pair<SipRequest, SipResponse> = registerLock.withLock {
         val previous = registration
         val request = if (previous == null) ua.newRequest("REGISTER", "sip:${config.domain}", NameAddr(config.sip.publicUserId))
         else ua.newRequest("REGISTER", "sip:${config.domain}", NameAddr(config.sip.publicUserId), from = previous.from,
@@ -884,8 +1138,16 @@ class McxClient(
         request.headers.add("Contact", registerContact())
             .add("Supported", "outbound, path")
             .add("Expires", expires.toString())
-        val response = ua.send(request)
-        if (!response.isSuccess) throw IllegalStateException("REGISTER: ${response.status} ${response.reason}")
+        val sent = if (parts == null) request else {
+            val (type, body) = Multipart.encode(parts)
+            request.headers.add("Content-Type", type)
+            SipRequest(request.method, request.uri, request.headers, body)
+        }
+        sent to ua.send(sent)
+    }
+
+    /** A REGISTER answered 2xx: the registration kept, its expiry and the time of the next reregistration; the expiry. */
+    private fun registered(request: SipRequest, response: SipResponse, expires: Int): Int {
         registration = request
         val mine = response.headers.values("Contact").map(NameAddr::parse)
             .firstOrNull { it.params["+sip.instance"]?.contains(config.clientId) == true }
@@ -900,13 +1162,13 @@ class McxClient(
     }
 
     /** RFC 3261 §10.2.2: remove this registration (its Contact, Expires 0); the final status. */
-    private suspend fun deregister(): Int? {
-        imsAka?.let { return it.deregister() }
-        val previous = registration ?: return null
+    private suspend fun deregister(): Int? = registerLock.withLock {
+        imsAka?.let { return@withLock it.deregister() }
+        val previous = registration ?: return@withLock null
         val request = ua.newRequest("REGISTER", "sip:${config.domain}", NameAddr(config.sip.publicUserId), from = previous.from,
             callId = previous.callId, cseq = (ua.lastSent[previous.callId] ?: previous).cseq.number + 1)
         request.headers.add("Contact", registerContact()).add("Expires", "0")
-        return ua.send(request).status
+        ua.send(request).status
     }
 
     // The reg event package (TS 24.229 §5.1.1.3, §5.1.1.5A, §5.1.1.7; RFC 3680, RFC 6665).
@@ -1094,7 +1356,7 @@ class McxClient(
     private suspend fun regDocument(info: RegInfo) {
         if (loggedOff) return
         val own = runCatching { RegEventRules.contactAddress(ua.contactUri()) }.getOrNull() ?: return
-        when (val action = RegEventRules.action(info, config.sip.publicUserId, own) ?: return) {
+        when (val action = RegEventRules.action(info, config.sip.publicUserId, own, registration?.callId) ?: return) {
             is RegEventRules.Action.Shortened -> {
                 val delayS = RegEventRules.refreshDelayS(registrationDurationS, action.expires)
                 nextRegisterAt = clock() + delayS
@@ -1147,6 +1409,7 @@ class McxClient(
         }
         for (subscription in subscriptions.values) endingSubscriptions.add(subscription.request.callId)
         subscriptions.clear()
+        allProcedures.forEach { it.drop() }
         dropDocumentSubscriptions()
         authEtags.clear(); affiliationEtags.clear()
         dropCsks()
@@ -1155,18 +1418,18 @@ class McxClient(
 
     // Service authorisation: PUBLISH poc-settings (TS 24.379 §7.2.2, TS 24.282 §7.2.2).
 
-    private fun psi(service: McService) = when (service) {
+    internal fun psi(service: McService) = when (service) {
         McService.MCPTT -> config.mcptt!!.psi; McService.MCDATA -> config.mcdata!!.psi; McService.MCVIDEO -> config.mcvideo!!.psi
     }
-    private fun icsi(service: McService) = when (service) { McService.MCPTT -> Icsi.MCPTT; McService.MCDATA -> Icsi.MCDATA; McService.MCVIDEO -> Icsi.MCVIDEO }
-    private fun ownId(service: McService) = when (service) {
+    internal fun icsi(service: McService) = when (service) { McService.MCPTT -> Icsi.MCPTT; McService.MCDATA -> Icsi.MCDATA; McService.MCVIDEO -> Icsi.MCVIDEO }
+    internal fun ownId(service: McService) = when (service) {
         McService.MCPTT -> config.mcptt!!.userId; McService.MCDATA -> config.mcdata!!.userId; McService.MCVIDEO -> config.mcvideo!!.userId
     }
     fun contactFor(service: McService) = "<${ua.contactUri()}>" + when (service) {
         McService.MCPTT -> Icsi.mcpttContactTags; McService.MCDATA -> Icsi.mcdataContactTags; McService.MCVIDEO -> Icsi.mcvideoContactTags
     }
 
-    private fun infoPart(service: McService, token: String? = null, requestUri: String? = null, withClientId: Boolean = true): Part {
+    internal fun infoPart(service: McService, token: String? = null, requestUri: String? = null, withClientId: Boolean = true): Part {
         val clientId = if (withClientId) config.clientId else null
         return when (service) {
             McService.MCPTT -> Part(McpttInfo.CONTENT_TYPE, McpttInfo(accessToken = token, requestUri = requestUri, clientId = clientId).encode().toByteArray())
@@ -1175,7 +1438,7 @@ class McxClient(
         }
     }
 
-    private fun serviceRequest(service: McService, method: String, event: String, parts: List<Part>): SipRequest {
+    internal fun serviceRequest(service: McService, method: String, event: String, parts: List<Part>): SipRequest {
         val request = ua.newRequest(method, psi(service), NameAddr(psi(service)))
         val (type, body) = Multipart.encode(parts)
         request.headers.add("P-Preferred-Service", icsi(service)).add("Event", event)
@@ -1213,8 +1476,12 @@ class McxClient(
         return null
     }
 
-    /** The service authorisation; false (and the reason in the service's state) when the service is not started. */
-    private suspend fun authorise(service: McService): Boolean {
+    /**
+     * The service authorisation; false (and the reason in the service's state) when the service is not started. A
+     * renewal (the service authorised, its publication held) carries a new CSK ([renewalCsk]),
+     * one that outlives [cskOutliveUnix] for the client's renewal of a CSK before its Expiry time ([renewDueCsks]).
+     */
+    private suspend fun authorise(service: McService, cskOutliveUnix: Long = 0): Boolean {
         notStarted(service)?.let { reason ->
             updateService(service) { it.copy(authorised = false, refused = reason) }
             event(reason)
@@ -1222,14 +1489,17 @@ class McxClient(
         }
         setPhase("authorising-${service.name.lowercase()}")
         val token = tokens?.accessToken ?: throw IllegalStateException("no access token")
-        val answerMode = when (service) {
-            McService.MCPTT -> config.mcptt!!.answerMode; McService.MCVIDEO -> config.mcvideo!!.answerMode; McService.MCDATA -> null
-        }
+        val answerMode = answerModeOf(service)
         if (keyed(service)) provisionKeys(service, token)
-        // TS 24.281 7.2.5: the MCVideo CSK goes to the MCVideo server with the authorisation, in application/mikey.
-        // TS 33.180 9.2.1.2 and 9.2.1.3: it is uploaded at the initial connection and stays in use for the session, so a
-        // later authorisation (a renewed access token) carries none; the server keeps it with the publication.
-        val parts = { listOfNotNull(infoPart(service, token = token), Part(PocSettings.CONTENT_TYPE, PocSettings.encode(config.clientId, answerMode).toByteArray()),
+        // TS 24.379, TS 24.281 and TS 24.282 clause 7.2.2 step 3: the CSK goes to the server with each authorisation,
+        // in application/mikey, a renewal's a new one ([renewalCsk]).
+        val renewal = serviceState(service).authorised && (authEtags[service] != null || serviceState(service).byRegister)
+        if (renewal && keyed(service) && csks[service] != null && cskUploads[service] == null)
+            // Never one that expires before the CSK it replaces (a token renewal near the end of the key period
+            // would otherwise get a CSK the server renews again at once).
+            renewalCsk(service, maxOf(cskOutliveUnix, csks[service]?.properties?.expiry ?: 0))
+        if (authorisesByRegister()) return authoriseByRegister(service, token, renewal)
+        val parts = { listOfNotNull(infoPart(service, token = token), Part(PocSettings.CONTENT_TYPE, pocSettings(service, answerMode).toByteArray()),
             cskUploads[service]?.let { Part("application/mikey", it.toByteArray()) }) }
         var request = serviceRequest(service, "PUBLISH", "poc-settings", parts()).also { it.headers.add("Expires", "4294967295") }
         authEtags[service]?.let { request.headers.add("SIP-If-Match", it) }
@@ -1242,19 +1512,104 @@ class McxClient(
             request = serviceRequest(service, "PUBLISH", "poc-settings", parts()).also { it.headers.add("Expires", "4294967295") }
             response = ua.send(request)
         }
+        // The server answered: the CSK the upload replaced is no longer accepted for received XML (MCData: soon).
+        authorisationAnswered(service, response.isSuccess)
         // §7.2.2: not authorised; this service is tried again after a growing delay, on the same registration
         // ([refuseService]). A 486 (§7.3.3 steps 3a and 3b,
         // warning 164, MCVideo 166, MCData 228) means the user is authorised on another client: the retry succeeds
         // once that one logs off or its authorisation ends. A refused request may still have spent its CSK upload (the
         // server opens it first): the retry uploads a new CSK.
         if (!response.isSuccess && cskUploads[service] != null) csks.remove(service)
-        if (!response.isSuccess) throw IllegalStateException("${service.name} service authorisation: ${response.status} ${response.reason}" +
-            (response.headers["Warning"]?.let { " ($it)" } ?: ""))
+        if (!response.isSuccess) throw AuthorisationRefused("${service.name} service authorisation: ${response.status} ${response.reason}" +
+            (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status, response.headers["Retry-After"])
         response.headers["SIP-ETag"]?.let { authEtags[service] = it }
         cskUploads.remove(service) // the server has the CSK
-        updateService(service) { it.copy(authorised = true, refused = null) }
+        if (service == McService.MCDATA && !renewal) mcdataLastGroup = null
+        updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1) }
         event("${service.name} authorised")
         return true
+    }
+
+    /**
+     * TS 24.379 §7.1 ("based on implementation"), as the Linux client's `mcptt.authorise_by_register`: the services are
+     * authorised in a REGISTER (`mcptt.authorise_by_register`, off by default). Not with IMS AKA, whose reregistrations
+     * the registrar challenges over the security associations ([ImsAkaRegistrar]) without a body: there the PUBLISH.
+     */
+    private fun authorisesByRegister(): Boolean = config.mcptt?.authoriseByRegister == true && imsAka == null
+
+    /**
+     * TS 24.379, TS 24.281 and TS 24.282 §7.2.1 (the SIP core passes the body to the server in a third-party REGISTER,
+     * §7.3.2): a REGISTER on the existing registration whose body is the service's info with the access token and the
+     * client ID (steps 1), 2); with protection enabled encrypted and signed under the CSK, [SignallingProtection]) and
+     * the CSK upload (application/mikey, protection step 1)), one REGISTER per service as the Linux client (§7.1 asks for
+     * a single REGISTER with a body per service; the services are authorised one after the other here). A REGISTER
+     * carries no service settings: after the first authorisation the MCPTT and MCVideo settings are set by the
+     * settings-only PUBLISH of §7.2.3 ("to set ... the MCPTT service settings"), whose entity-tag the log-off names
+     * (§7.2.1A NOTE 3); MCData has none (TS 24.282 §7.2.3 is for its settings only). A renewal (a renewed access token)
+     * is a REGISTER again with a new CSK ([renewalCsk]). The 200 (OK) is the registrar's: a server that refuses the
+     * third-party REGISTER cannot tell the client (TS 24.229 §5.4.1.7).
+     */
+    private suspend fun authoriseByRegister(service: McService, token: String, renewal: Boolean): Boolean {
+        val parts = listOfNotNull(infoPart(service, token = token), cskUploads[service]?.let { Part("application/mikey", it.toByteArray()) })
+        event("${service.name} service authorisation by REGISTER (§7.2.1)")
+        val (request, response) = sendRegister(registerExpires(), parts)
+        authorisationAnswered(service, response.isSuccess)
+        if (!response.isSuccess && cskUploads[service] != null) csks.remove(service)
+        if (!response.isSuccess) throw AuthorisationRefused("${service.name} service authorisation by REGISTER: ${response.status} ${response.reason}" +
+            (response.headers["Warning"]?.let { " ($it)" } ?: ""), response.status, response.headers["Retry-After"])
+        registered(request, response, registerExpires())
+        cskUploads.remove(service)
+        if (service == McService.MCDATA && !renewal) mcdataLastGroup = null
+        updateService(service) { it.copy(authorised = true, refused = null, authorisations = it.authorisations + 1, byRegister = true) }
+        event("${service.name} authorised by REGISTER")
+        if (!renewal) proceduresOf(service)?.let { procedures ->
+            // The registrar's 200 (OK) may come before the server has the third-party REGISTER: a refused PUBLISH is
+            // sent again, a few times.
+            for (attempt in 1..SETTINGS_AFTER_REGISTER_ATTEMPTS) {
+                val outcome = procedures.settingsPublish()
+                event("${service.name} service settings after the authorisation by REGISTER (§7.2.3): ${outcome.status}")
+                if (outcome.status in 200..299 || attempt == SETTINGS_AFTER_REGISTER_ATTEMPTS) break
+                delay(SETTINGS_AFTER_REGISTER_RETRY_MS)
+            }
+        }
+        return true
+    }
+
+    /**
+     * The current answer mode of [service] (TS 24.379 §7.2.3 4) a)): the user's ([setAnswerMode]), else the configured
+     * one; null for MCData, whose settings have none.
+     */
+    fun answerModeOf(service: McService): String? = answerModes[service] ?: when (service) {
+        McService.MCPTT -> config.mcptt?.answerMode; McService.MCVIDEO -> config.mcvideo?.answerMode; McService.MCDATA -> null
+    }
+    private val answerModes = ConcurrentHashMap<McService, String>()
+
+    /** The answer mode the user chose for [service] ("automatic" or "manual"), sent with its next service settings. */
+    fun setAnswerMode(service: McService, mode: String) {
+        require(mode == "automatic" || mode == "manual") { "answer mode automatic|manual" }
+        answerModes[service] = mode
+    }
+
+    /**
+     * The poc-settings of this client for [service] (TS 24.379 §7.2.3 4), §7.2.2): the answer mode, the selected user
+     * profile's "user-profile-index" (MCPTT: the configured `profile_index`, TS 24.484 §7.2.2.1) and <multiplex-support>.
+     */
+    internal fun pocSettings(service: McService, answerMode: String? = answerModeOf(service)): String =
+        PocSettings.encode(config.clientId, answerMode, if (service == McService.MCPTT) config.mcptt?.profileIndex ?: 0 else 0)
+
+    /** RFC 3903: the entity-tag of the service's poc-settings publication (the service authorisation's, §7.2.2). */
+    internal fun settingsEtag(service: McService): String? = authEtags[service]
+    internal fun settingsEtag(service: McService, etag: String?) { if (etag == null) authEtags.remove(service) else authEtags[service] = etag }
+
+    /**
+     * TS 24.379 §7.2.1A NOTE 3 (§7.3.5 at the server): the removal of the service settings (a settings-only PUBLISH
+     * with Expires 0) logs the client off the service, its affiliations removed with them.
+     */
+    internal fun settingsRemoved(service: McService) {
+        authEtags.remove(service); affiliationEtags.remove(service)
+        subscriptions.remove(service)?.let { endingSubscriptions.add(it.request.callId) }
+        updateService(service) { ServiceState(refused = "${service.name} settings removed: logged off the service") }
+        event("${service.name} service settings removed: logged off the service")
     }
 
     // Configuration management and group document subscriptions (TS 24.484 §6.3.13.2.2, TS 24.481 §6.3.13.2.1).
@@ -1403,7 +1758,10 @@ class McxClient(
             val dialog = subscription.dialog ?: continue
             if (!send) continue
             val request = ua.inDialog(dialog, "SUBSCRIBE")
-            request.headers.add("P-Preferred-Service", icsi(McService.MCPTT)).add("Event", DocumentSubscriptions.EVENT).add("Expires", "0")
+            // TS 37.579-1 table 5.5.2.14-1: Accept application/xcap-diff+xml in every xcap-diff SUBSCRIBE, this one too
+            // (RFC 6665 §7.2 leaves it optional; RFC 5875 makes xcap-diff the default), as the Linux client.
+            request.headers.add("P-Preferred-Service", icsi(McService.MCPTT)).add("Event", DocumentSubscriptions.EVENT)
+                .add("Accept", DocumentSubscriptions.ACCEPT).add("Expires", "0")
             val status = runCatching { ua.send(request).status }.getOrNull()
             event("document subscription ended (SUBSCRIBE Expires 0): $status")
         }
@@ -1457,6 +1815,11 @@ class McxClient(
         withTimeoutOrNull(5_000) { subscription.firstNotify.await() }
         val body = Affiliation.publish(service, ownId(service), config.clientId, groups)
         val parts = listOf(infoPart(service, requestUri = ownId(service)), Part(Affiliation.CONTENT_TYPE, body.toByteArray()))
+        // The groups this PUBLISH gives up: affiliated now, not wanted any more.
+        val leaving = subscription.affiliations.filter { (g, st) -> g !in groups && Affiliation.counts(st) }.keys
+        // TS 24.282 §16.2.1.1 p3: the group newly asked for, or (the first request of all) the first one affiliated to.
+        if (service == McService.MCDATA) (groups.firstOrNull { !Affiliation.counts(subscription.affiliations[it]) }
+            ?: groups.firstOrNull().takeIf { mcdataLastGroup == null })?.let { mcdataLastGroup = it }
         // §9.2.1.2 steps 4 and 5: Expires 0 when no group is wanted.
         val expires = if (groups.isEmpty()) "0" else "4294967295"
         val request = serviceRequest(service, "PUBLISH", "presence", parts).also { it.headers.add("Expires", expires) }
@@ -1470,9 +1833,12 @@ class McxClient(
         }
         if (!response.isSuccess) throw IllegalStateException("${service.name} affiliation: ${response.status} ${response.reason}")
         response.headers["SIP-ETag"]?.let { affiliationEtags[service] = it }
-        // Affiliated when a NOTIFY says so for every group (§9.2.1.3); the p-id is not reliable.
+        // Affiliated when a NOTIFY says so for every group (§9.2.1.3); the p-id is not reliable. A group given up is
+        // waited for too (TS 24.281 §8.2.1.2: the de-affiliation from one group shows in the next NOTIFY), without
+        // failing when the server does not notify it in time.
         val deadline = System.currentTimeMillis() + 10_000
-        while (groups.any { !Affiliation.counts(subscription.affiliations[it]) }) {
+        val left = { subscription.affiliations.filter { (g, st) -> g in leaving && Affiliation.counts(st) }.keys }
+        while (groups.any { !Affiliation.counts(subscription.affiliations[it]) } || left().isNotEmpty()) {
             val wait = deadline - System.currentTimeMillis()
             if (wait <= 0 || withTimeoutOrNull(wait) { subscription.changed.await() } == null) break
             subscription.changed = CompletableDeferred()
@@ -1487,23 +1853,34 @@ class McxClient(
      * and a retry on the same registration after the start-up's growing delay ([ClientConfig.recovery], no value of the
      * specifications: TS 33.180 C-2 and C-3 "may be repeated ... as necessary", without a timer), at once on Retry now.
      */
-    private fun refuseService(service: McService, groups: List<String>, lifeline: CompletableDeferred<Throwable?>, reason: String) {
+    private fun refuseService(service: McService, groups: List<String>, lifeline: CompletableDeferred<Throwable?>, reason: String,
+                              firstDelayMs: Long = config.recovery.firstRetryMs) {
         val message = "${service.name} not authorised: $reason"
         event(message)
         updateService(service) { it.copy(authorised = false, refused = message) }
         _status.update { it.copy(lastError = message) }
         if (serviceRetries[service]?.isActive == true) return
-        serviceRetries[service] = scope.launch { retryService(service, groups, lifeline) }
+        serviceRetries[service] = scope.launch { retryService(service, groups, lifeline, firstDelayMs) }
     }
 
-    private suspend fun retryService(service: McService, groups: List<String>, lifeline: CompletableDeferred<Throwable?>) {
+    /**
+     * The delay before the next authorisation attempt after [e]: the Retry-After of a 500 or 503 (RFC 3261 §20.33,
+     * [ClientRules.authorisationRetryDelayMs]), else [backoffMs].
+     */
+    private fun retryDelay(e: Throwable, backoffMs: Long): Long =
+        (e as? AuthorisationRefused)?.let { ClientRules.authorisationRetryDelayMs(it.status, it.retryAfter, backoffMs) } ?: backoffMs
+
+    private suspend fun retryService(service: McService, groups: List<String>, lifeline: CompletableDeferred<Throwable?>,
+                                     firstDelayMs: Long) {
         var backoff = config.recovery.firstRetryMs
+        var wait = firstDelayMs
         while (true) {
             val now = serviceRetryNow
-            updateService(service) { it.copy(nextRetryAt = clock() + backoff / 1000) }
-            withTimeoutOrNull(backoff) { select<Unit> { now.onAwait {}; lifeline.onAwait {} } }
+            updateService(service) { it.copy(nextRetryAt = clock() + wait / 1000) }
+            withTimeoutOrNull(wait) { select<Unit> { now.onAwait {}; lifeline.onAwait {} } }
             if (lifeline.isCompleted || loggedOff || signedOut) return
             backoff = if (now.isCompleted) config.recovery.firstRetryMs else (backoff * 2).coerceAtMost(config.recovery.lastRetryMs)
+            wait = backoff
             updateService(service) { it.copy(nextRetryAt = null) }
             try {
                 if (authorise(service)) bringUpAuthorised(service, groups)
@@ -1514,6 +1891,8 @@ class McxClient(
             } catch (e: Exception) {
                 if (lifeline.isCompleted || loggedOff || signedOut) return
                 val message = "${service.name} not authorised: ${e.message ?: e}"
+                wait = retryDelay(e, backoff)
+                if (wait != backoff) event("${service.name}: Retry-After ${wait / 1000} s")
                 event(message)
                 updateService(service) { it.copy(authorised = false, refused = message) }
                 _status.update { it.copy(lastError = message) }
@@ -1546,7 +1925,7 @@ class McxClient(
             throw e
         } catch (e: Exception) {
             if (loggedOff || signedOut || lifeline.isCompleted) throw e
-            refuseService(service, groups, lifeline, e.message ?: e.toString())
+            refuseService(service, groups, lifeline, e.message ?: e.toString(), retryDelay(e, config.recovery.firstRetryMs))
             return
         }
         if (!authorised) return
@@ -1583,7 +1962,10 @@ class McxClient(
      * status: the info body names the user with `functional-alias-status-determination`, Expires 4294967295 for the
      * state and its changes.
      */
-    private suspend fun subscribeAliases(channel: AliasChannel) {
+    private suspend fun subscribeAliases(channel: AliasChannel) = channel.subscribing.withLock {
+        // A status change asked for while the subscription after the service authorisation is being made (6.2.14)
+        // uses that subscription, not a second one whose NOTIFYs would race the first's.
+        if (channel.dialog != null) return@withLock
         val service = channel.service
         val request = serviceRequest(service, "SUBSCRIBE", "presence", listOf(aliasInfo(service, ownId(service), "functional-alias-status-determination")))
         request.headers.add("Contact", contactFor(service)).add("Accept", FunctionalAliasPidf.CONTENT_TYPE).add("Expires", "4294967295")
@@ -1616,6 +1998,15 @@ class McxClient(
      * alias comes in the status NOTIFY. A take-over carries <take-over> only for the aliases offered as
      * `take-over-possible` (step 6 d); the others are asked for as activations, and taken over once the NOTIFY offers them.
      */
+    /**
+     * The user's own alias request ([aliasRequest]): TS 24.379 §9A.2.1.2 p3 (TS 24.282 §22.2.1.2, TS 24.281 §20.2.1.2),
+     * a deactivation of an alias that a met location criterion activated and locks is suppressed, the user told.
+     */
+    suspend fun userAliasRequest(action: String, aliases: List<String>, service: McService = McService.MCPTT) {
+        if (action == "deactivate") locationRules.checkUserDeactivation(service, aliases)
+        aliasRequest(action, aliases, service)
+    }
+
     suspend fun aliasRequest(action: String, aliases: List<String>, service: McService = McService.MCPTT) {
         require(action in setOf("activate", "takeover", "deactivate") && aliases.isNotEmpty()) { "usage: activate|takeover|deactivate <alias>..." }
         val channel = aliasChannels[service] ?: throw IllegalStateException("${service.name} not provisioned")
@@ -1632,11 +2023,29 @@ class McxClient(
         if (others.isNotEmpty()) { channel.takeOverWanted += others; publishAliases(channel, action, others, false) }
     }
 
+    /** The aliases of [service] asked for: in the status change not yet notified, or standing (activated or activating). */
+    internal fun aliasesAwaited(service: McService): Set<String> = aliasChannels[service]?.let { it.wanted ?: it.state.value.standing }.orEmpty().toSet()
+
     /** The alias presented on this user's outgoing requests of [service] (§11.1.1.2.1.1 step 14c), or none. */
     fun useAlias(alias: String?, service: McService = McService.MCPTT) {
         val channel = aliasChannels[service] ?: throw IllegalStateException("${service.name} not provisioned")
-        if (alias != null && alias !in channel.state.value.active) throw IllegalStateException("$alias is not active for this user")
-        channel.state.update { it.copy(inUse = alias) }
+        // An alias whose activation is awaited (its PUBLISH answered, the NOTIFY not yet in) is kept for use once active.
+        val activating = alias != null && channel.wanted?.contains(alias) == true
+        var refused = false
+        channel.state.update { s -> FunctionalAliasRules.use(s, alias, activating) ?: s.also { refused = true } }
+        if (refused) throw IllegalStateException("$alias is not active for this user")
+    }
+
+    /**
+     * The functional alias to present on a request of [service] now: the one in use while active. When the alias the
+     * user chose is still being activated ([FunctionalAliasState.pendingUse]), wait up to [timeoutMs] for the NOTIFY
+     * that activates it (§9A.2.1.3), so that the request carries it (TS 24.282 §10.2.4.2.1 1)b)ii), §9.2.4.2.3 8)b)iv)).
+     */
+    suspend fun awaitAlias(service: McService, timeoutMs: Long = 5_000): String? {
+        val state = aliasesOf(service)
+        if (state.value.pendingUse != null)
+            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { state.first { it.pendingUse == null } }
+        return state.value.let { a -> a.inUse?.takeIf { it in a.active } }
     }
 
     /**
@@ -1678,7 +2087,8 @@ class McxClient(
         val body = Multipart.parse(request.contentType, request.body).firstOrNull { it.mediaType == FunctionalAliasPidf.CONTENT_TYPE }?.text ?: return
         val status = runCatching { FunctionalAliasPidf.parseStatus(body, service) }.getOrNull() ?: return
         // Computed once (its take-overs leave the wanted set), then set: NOTIFYs of one subscription arrive in order.
-        val result = FunctionalAliasRules.notified(channel.state.value, status, channel.publish, channel.takeOverWanted)
+        val result = FunctionalAliasRules.notified(channel.state.value, status, channel.publish, channel.takeOverWanted,
+            awaiting = channel.wanted.orEmpty())
         channel.state.value = result.state
         if (status.publishId != null && status.publishId == channel.publish?.publishId) channel.wanted = null
         event("${service.name} functional alias status: active ${result.state.active}, take-over possible ${result.state.takeOverPossible}")
@@ -1688,7 +2098,116 @@ class McxClient(
     }
 
     /** Change the groups of [service] (full state, TS 24.379 §9.2.1.2). */
-    suspend fun setAffiliations(service: McService, groups: List<String>) = affiliate(service, groups)
+    suspend fun setAffiliations(service: McService, groups: List<String>) {
+        val phase = _status.value.phase
+        try { affiliate(service, groups) } finally { if (_status.value.phase.startsWith("affiliating")) setPhase(phase) }
+    }
+
+    // The groups this client wants to be affiliated to (TS 24.379 §9.2.1.2: each PUBLISH names all of them).
+
+    /** The groups of [service] the provisioning names (MCPTT: else those of the user profile), affiliated at start-up. */
+    fun baseGroups(service: McService): List<String> = when (service) {
+        McService.MCPTT -> config.mcptt?.groups.orEmpty().ifEmpty { profile?.groups ?: emptyList() }
+        McService.MCDATA -> config.mcdata?.groups.orEmpty()
+        McService.MCVIDEO -> config.mcvideo?.groups.orEmpty()
+    }.distinct()
+
+    /**
+     * Groups affiliated besides the base ones ([monitor], or accepted in a negotiated-mode request, §9.2.1.5), and base
+     * groups the user gave up in such a request; both kept across new registrations.
+     */
+    private val extraGroups = ConcurrentHashMap<McService, List<String>>()
+    private val droppedGroups = ConcurrentHashMap<McService, Set<String>>()
+
+    /** The groups of [service] this client is to be affiliated to: the base groups left and the extra ones. */
+    fun wantedGroups(service: McService): List<String> =
+        (baseGroups(service).filter { it !in droppedGroups[service].orEmpty() } + extraGroups[service].orEmpty()).distinct()
+
+    /** The MCPTT groups monitored besides the base ones (TS 24.379 §9.2.1.2). */
+    val monitoredGroups: List<String> get() = extraGroups[McService.MCPTT].orEmpty()
+
+    /** The groups of the MCPTT user profile (TS 24.484 §8.3.2 <MCPTTGroupInfo>) that may be monitored: not base groups. */
+    val monitorableGroups: List<String> get() = (profile?.groups ?: emptyList()).filter { it !in baseGroups(McService.MCPTT) }.distinct()
+
+    /**
+     * TS 24.379 §9.2.1.2: affiliate, besides the base groups, to [groups] of the user profile (`monitor <group>...`;
+     * none: `monitor none`): their group calls and alerts are received too. The PUBLISH lists every group wanted.
+     */
+    suspend fun monitor(groups: List<String>) {
+        if (!_status.value.mcptt.authorised) throw IllegalStateException("MCPTT not authorised")
+        val base = baseGroups(McService.MCPTT)
+        val wanted = groups.filter { it !in base }.distinct()
+        val profileGroups = profile?.groups ?: emptyList()
+        wanted.firstOrNull { it !in profileGroups }?.let { throw IllegalArgumentException("$it is not a group of the user profile") }
+        if (wanted.size > MAX_MONITORED) throw IllegalArgumentException("at most $MAX_MONITORED groups are monitored")
+        extraGroups[McService.MCPTT] = wanted
+        event("monitored groups: $wanted")
+        reaffiliate(McService.MCPTT)
+    }
+
+    /**
+     * TS 24.379 §9.2.1.5 step 3 (as §9.2.1.2): affiliate to each of [affiliate] not affiliated, de-affiliate from each of
+     * [leave] affiliated; no other group changes. One PUBLISH with every group wanted, when anything changes.
+     */
+    suspend fun changeAffiliation(service: McService, affiliate: List<String>, leave: List<String>) {
+        val current = when (service) { McService.MCPTT -> _status.value.mcptt; McService.MCDATA -> _status.value.mcdata; McService.MCVIDEO -> _status.value.mcvideo }
+        val join = affiliate.filter { !Affiliation.counts(current.affiliations[it]) }.distinct()
+        val part = leave.filter { Affiliation.counts(current.affiliations[it]) }.distinct()
+        if (join.isEmpty() && part.isEmpty()) { event("${service.name} affiliation unchanged"); return }
+        val base = baseGroups(service)
+        extraGroups[service] = (extraGroups[service].orEmpty() + join.filter { it !in base } - part.toSet()).distinct()
+        droppedGroups[service] = droppedGroups[service].orEmpty() - join.toSet() + part.filter { it in base }
+        event("${service.name} affiliation change: affiliate $join, de-affiliate $part")
+        reaffiliate(service)
+    }
+
+    /**
+     * TS 24.379 §10.1.1.2.1.1 p5 1) to 3): a call to [group] refused 403 "120 user is not affiliated to this group". The
+     * server has just said the user is not affiliated, so what this client believed is set aside: the PUBLISH of
+     * §9.2.1.2 goes out whatever it was, and true only when a NOTIFY after it (§9.2.1.3) says the user is affiliated;
+     * false when the PUBLISH fails, no such NOTIFY comes, or [group] is not one this client wants.
+     */
+    suspend fun affiliateAfterRefusal(service: McService, group: String): Boolean {
+        val subscription = subscriptions[service] ?: return false
+        if (group !in wantedGroups(service)) return false
+        subscription.affiliations = subscription.affiliations - group
+        return runCatching { reaffiliate(service) }.onFailure { event("${service.name} affiliation after a 403 \"120\": ${it.message}") }
+            .isSuccess && Affiliation.counts(subscription.affiliations[group])
+    }
+
+    /**
+     * TS 24.379 §10.1.4.2.2 step 1 (<affiliation-required> "true" in a remote group selection change request): b) the
+     * affiliation status subscription of §9.2.1.3 made first when none is in force (never made, or ended), so that the
+     * NOTIFY of c) reaches this client; a) the PUBLISH of §9.2.1.2 with [group] among the groups wanted; c) true when a
+     * NOTIFY after it says the user is affiliated to [group]. As every affiliation of this client ([affiliate]), c) is
+     * judged from the affiliation status the NOTIFYs give rather than their <p-id>. A failed affiliation leaves [group]
+     * out of the groups wanted again, so that later PUBLISHes do not keep asking for it.
+     */
+    suspend fun affiliateForSelection(service: McService, group: String): Boolean {
+        if (subscriptions[service] == null) {
+            if (runCatching { subscribe(service) }.onFailure { event("${service.name} remote group selection: subscription: ${it.message}") }.isFailure)
+                return false
+        }
+        val wanted = group in wantedGroups(service)
+        val done = runCatching { changeAffiliation(service, listOf(group), emptyList()) }
+            .onFailure { event("${service.name} remote group selection: affiliation to $group: ${it.message}") }.isSuccess
+        val affiliated = done && Affiliation.counts(subscriptions[service]?.affiliations?.get(group))
+        if (!affiliated && !wanted) extraGroups[service] = extraGroups[service].orEmpty() - group
+        return affiliated
+    }
+
+    /** The affiliation PUBLISH of [service]'s wanted groups while up: the phase returns to what it was ("ready"). */
+    private suspend fun reaffiliate(service: McService) {
+        val phase = _status.value.phase
+        try { affiliate(service, wantedGroups(service)) } finally { if (_status.value.phase.startsWith("affiliating")) setPhase(phase) }
+    }
+
+    /** This client's affiliation status of [service], by group, as the server last notified it. */
+    fun affiliationsOf(service: McService): Map<String, String> = serviceState(service).affiliations
+
+    private fun serviceState(service: McService): ServiceState = when (service) {
+        McService.MCPTT -> _status.value.mcptt; McService.MCDATA -> _status.value.mcdata; McService.MCVIDEO -> _status.value.mcvideo
+    }
 
     private fun updateService(service: McService, change: (ServiceState) -> ServiceState) = _status.update {
         when (service) {
@@ -1699,6 +2218,38 @@ class McxClient(
     }
 
     // Refreshes.
+
+    /**
+     * TS 33.180 clause 9.2.1.4 lets the server renew a CSK by a key download, "due to CSK revocation or expiry" (TS
+     * 24.379 and TS 24.281 clause 7.3.7: only with confidentiality protection enabled); annex E.6.10: past its Expiry
+     * time the CSK "shall no longer be used", and XML and floor control protection under it stop. A CSK the server
+     * has not renewed [ClientRules.CSK_RENEWAL_MARGIN_S] before its Expiry time (integrity protection only, or a server
+     * that does not renew: the MCData server never does, it sends no key download) is replaced by the client: its
+     * service authorisation is renewed with the access token it holds and a new CSK that outlives the old one (TS
+     * 24.379, TS 24.281 and TS 24.282 clause 7.2.2 step 3,
+     * [authorise]). Once per CSK: none while an upload is pending. A failure is tried again after
+     * [ClientRules.CSK_RENEWAL_RETRY_S]. As the Linux client's csk_renewal_tick.
+     */
+    private suspend fun renewDueCsks(now: Long) {
+        if (loggedOff || signedOut || now < cskRenewalRetryAt) return
+        for (service in listOf(McService.MCPTT, McService.MCVIDEO, McService.MCDATA)) {
+            val csk = csks[service] ?: continue
+            val keys = keyClients[service] ?: continue
+            val expiry = csk.properties?.expiry ?: continue
+            if (!serviceState(service).authorised || authEtags[service] == null || cskUploads[service] != null) continue
+            if (!ClientRules.cskRenewalDue(expiry, now, keys.keyPeriodS())) continue
+            event("${service.name} CSK %08x renewal before its Expiry time $expiry".format(csk.csbId))
+            try {
+                authorise(service, cskOutliveUnix = expiry)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                event("${service.name} CSK renewal failed: ${e.message}")
+                _status.update { it.copy(lastError = "${service.name} CSK renewal: ${e.message}") }
+                cskRenewalRetryAt = now + ClientRules.CSK_RENEWAL_RETRY_S
+            }
+        }
+    }
 
     private suspend fun housekeeping() {
         val started = clock()
@@ -1712,6 +2263,7 @@ class McxClient(
                 renewToken()
                 setPhase("ready")
             }
+            renewDueCsks(now)
             if (now >= nextRegisterAt) {
                 // A failed reregistration ends the flow, so that [start] makes an initial registration (TS 24.229
                 // §5.1.1.4.1: the UE can reregister "via an initial registration" at any time; it shall after a 403,
@@ -1765,6 +2317,10 @@ class McxClient(
             if ((request.headers["Subscription-State"] ?: "").trim().startsWith("terminated")) endingSubscriptions.remove(request.callId)
             return
         }
+        if (request.method == "MESSAGE" && cskKeyDownload(tx)) return
+        // TS 24.379 §7.2.4, §9.2.1.3, §9.2.1.6: the NOTIFYs of the procedures' subscriptions; §9.2.1.5: an affiliation
+        // command in a MESSAGE (TS 24.281 §8.2.1.5 for MCVideo's, application/vnd.3gpp.mcvideo-affiliation-command+xml).
+        for (p in allProcedures) if (p.handle(tx)) return
         // TS 24.484 §6.3.13.2.2, TS 24.481 §6.3.13.2.1: a NOTIFY of a document subscription, answered 200 (RFC 6665
         // §4.1.3), its documents read after the answer; "terminated" ends the subscription.
         if (request.method == "NOTIFY" && eventPackage(request) == DocumentSubscriptions.EVENT) {
@@ -1795,7 +2351,8 @@ class McxClient(
         }
         if (request.method == "NOTIFY" && request.headers["Event"]?.substringBefore(';')?.trim() == "presence") {
             val subscription = subscriptions.values.firstOrNull { it.request.callId == request.callId }
-            if (subscription == null) { tx.respond(481); return }
+            // Another presence subscription of a service (MCVideo group dynamic data, TS 24.281 §8.2.1.6) is its handler's.
+            if (subscription == null) { for (handler in handlers) if (handler.handle(tx)) return; tx.respond(481); return }
             tx.respond(200)
             if (request.body.isNotEmpty()) {
                 val body = Multipart.parse(request.contentType, request.body).firstOrNull { it.mediaType == Affiliation.CONTENT_TYPE }?.text
@@ -1815,6 +2372,48 @@ class McxClient(
         notHandled(tx)
     }
 
+    /**
+     * TS 24.379 clause 7.2.5 and TS 24.281 clause 7.2.5 with TS 33.180 clauses 5.8 and 9.2.1.4: a SIP MESSAGE with the
+     * MCPTT or MCVideo ICSI in P-Asserted-Service and an application/mikey body whose CSB-ID is a CSK-ID (four most
+     * significant bits '2') is a CSK key download, as the Linux client takes it. The I_MESSAGE is opened with the
+     * service's key material (TS 33.180 clause 5.8.1: the key is "encrypted specifically to the MC user"), its
+     * initiator (IDRi) being the participating function's public service identity (step 1 a) i)) and its signature
+     * verified with that identity (steps 1 c) and d)); any failure is answered 488 with warning 136. On success the CSK
+     * replaces the one held (step 2; TS 33.180 clause 9.2.1.4: "discard any previous CSKs ... and use the new CSK for
+     * uplink signaling") and the answer is 200 (OK) (TS 33.180 clause 5.8.2 step 2). False when the MESSAGE is none.
+     * Not done: the identity hiding of step 1 b), the MCData key download (TS 24.282 clause 7.2.5: the signalling
+     * algorithm has no coding, spec defect).
+     */
+    private suspend fun cskKeyDownload(tx: ServerTransaction): Boolean {
+        val request = tx.request
+        val service = when (request.headers["P-Asserted-Service"]?.trim()) {
+            Icsi.MCPTT -> McService.MCPTT.takeIf { config.mcptt != null }
+            Icsi.MCVIDEO -> McService.MCVIDEO.takeIf { config.mcvideo != null }
+            else -> null
+        } ?: return false
+        val mikey = Multipart.parse(request.contentType, request.body).firstOrNull { it.mediaType == "application/mikey" }?.text?.trim()
+            ?: return false
+        val csbId = runCatching { Mikey.csbIdOf(java.util.Base64.getDecoder().decode(mikey)) }.getOrNull() ?: return false
+        if (csbId ushr 28 != 2L) return false
+        try {
+            val keys = keyClients[service] ?: throw KeyError("no key material for the service")
+            val csk = keys.acceptCsk(psi(service), mikey)
+            // The CSK replaced stays receive-only for the server's requests already protected under it (an OpenMCS
+            // choice, as the Linux client; clause 9.2.1.4 says to discard it), until the next authorisation answer or
+            // key download; the calls in progress go on under the new one ([useCsk], RFC 3711 section 3.4).
+            csks[service]?.let { cskReplaced[service] = it }
+            cskUploads.remove(service)
+            useCsk(service, csk)
+            event("${service.name} CSK key download: CSK %08x".format(csk.csbId))
+            tx.respond(200)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            event("${service.name} CSK key download refused: ${e.message}")
+            tx.respond(488, extra = listOf("Warning" to "399 mcx \"136 authentication of the MIKEY-SAKKE I_MESSAGE failed\""))
+        }
+        return true
+    }
+
     private suspend fun notHandled(tx: ServerTransaction) {
         when (tx.request.method) {
             "OPTIONS" -> tx.respond(200)
@@ -1830,6 +2429,9 @@ class McxClient(
     private fun nextBackoff(backoff: Long): Long =
         if (reconnectNow.isCompleted) config.recovery.firstRetryMs else (backoff * 2).coerceAtMost(config.recovery.lastRetryMs)
 }
+
+/** A refused service authorisation PUBLISH (TS 24.379 §7.2.2): its status and the Retry-After it carried. */
+class AuthorisationRefused(message: String, val status: Int, val retryAfter: String?) : IllegalStateException(message)
 
 /** A bounded log of client events and SIP messages, for the status view and the debug endpoint. */
 class EventLog(private val capacity: Int = 500) {
@@ -1848,5 +2450,12 @@ class EventLog(private val capacity: Int = 500) {
     fun trace(direction: String, message: SipMessage) { tracer?.invoke(direction, message) }
 }
 
+/** At most this many groups are monitored besides the base groups (as the Linux client). */
+const val MAX_MONITORED = 16
+
 /** TS 24.229 §5.1.1.2.1: "the value of 600 000 seconds as the value desired for the duration of the registration". */
 private const val IMS_AKA_REGISTER_EXPIRES = 600_000
+
+/** The service settings PUBLISH after an authorisation by REGISTER (TS 24.379 §7.2.3): how often, and how far apart. */
+private const val SETTINGS_AFTER_REGISTER_ATTEMPTS = 3
+private const val SETTINGS_AFTER_REGISTER_RETRY_MS = 1_000L

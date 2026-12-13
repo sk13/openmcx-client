@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Incoming SIP requests in the clear: notifications, messages, INFO and the terminating group, private, first-to-answer,
@@ -46,6 +46,10 @@ SipResponse Client::incoming_clear(const SipMessage &message) {
     }
     // TS 24.379 clauses 8.3.1.2 and 8.4.1.2: requests in the pre-established session's dialog.
     if (auto answer = pre_session_request(message)) return *answer;
+    // TS 24.282 clauses 9.2.5, 18.3.3.1.2 and 18.3.4.1.2: requests in the MCData pre-established session's dialog.
+    if (auto answer = mcdata_pre_request(message)) return *answer;
+    // TS 24.281 clauses 15.2.2.4, 22.2.2.2.1 and 22.2.2.2.2: requests in the MCVideo pre-established session's dialog.
+    if (auto answer = mcvideo_pre_request(message)) return *answer;
     if (message.method == "MESSAGE") return incoming_clear_message(message);
     if (message.method == "INFO") return incoming_clear_info(message);
     if (message.method == "NOTIFY") return incoming_clear_notify(message);
@@ -194,7 +198,19 @@ SipResponse Client::private_service_received(const SipMessage &message, const Mc
     response.status_code = 403;
     return response;
   }
-  schedule([this, info] { service_message(info); });
+  // TS 24.379 annex F.1.3 (clause 6.3.2.6 1) c) i)): the <forwarding-target-is-functional-alias> of a forwarding
+  // request (xs:boolean), which the MCPTT-Info codec does not keep, read from the body (clause 11.1.1.2.1.1 14C) b) v),
+  // c) v), e) ii) F); clause 11.1.1.2.2.1 8) c) ii) E) V), F) V), G) VI)).
+  auto received = info;
+  if (const auto body = body_of(message, mcptt_mime)) {
+    auto value = std::string(client_rules::xml_element_content(*body, "forwarding-target-is-functional-alias"));
+    std::erase_if(value, [](unsigned char c) { return std::isspace(c); });
+    if (value == "true" || value == "1")
+      received.service["forwarding-target-is-functional-alias"] = "true";
+    else if (value == "false" || value == "0")
+      received.service["forwarding-target-is-functional-alias"] = "false";
+  }
+  schedule([this, info = std::move(received)] { service_message(info); });
   return response;
 }
 
@@ -232,6 +248,13 @@ SipResponse Client::adhoc_alert_message(const SipMessage &message, const McpttIn
                                                   {"criteria", info.participant_criteria}};
   } else {
     received_adhoc_alerts_.erase(info.calling_group);
+    // TS 24.379 clause 12.1A.1.3 2) b): a cancellation whose <originated-by> is this user's MCPTT ID (this user's alert
+    // cancelled by an authorised user, NOTE 2): "AH-MEA 1: no-adhoc-alert".
+    if (!info.originated_by.empty() && info.originated_by == user() && ah_mea_ != 1) {
+      ah_mea_ = 1;
+      own_alert_group_.clear();
+      event("own_adhoc_alert_cancelled", {{"group", info.calling_group}, {"from", info.calling_user}});
+    }
   }
   event("adhoc_alert_notification", {{"group", info.calling_group}, {"active", *info.adhoc_alert}});
   return response;
@@ -245,9 +268,13 @@ SipResponse Client::priority_notice(const SipMessage &message) {
   response.status_code = 200;
   // TS 24.379 clause 6.2.8.1.13: an INFO in the group call's dialog (From: the dialog's remote party) with the
   // mcptt-info of clause 6.3.3.1.18 3) (only the priority indications, no <mcptt-request-uri> nor group) is about the
-  // call's group; a MESSAGE comes from the participating function's PSI.
+  // call's group; a MESSAGE comes from the participating function's PSI. A call over the pre-established session takes
+  // the session's dialog for its own (clause 10.1.2.2.2.1 p8, pre_session_info).
   const bool in_call_info = message.method == "INFO";
-  if (in_call_info ? (message.dialog_id != dialog_ || get_header(message.headers, "Info-Package") != "g.3gpp.mcptt-info")
+  const bool call_dialog =
+      message.dialog_id == dialog_ ||
+      (call_over_pre_session() && pre_session_ && message.dialog_id == pre_session_->dialog);
+  if (in_call_info ? (!call_dialog || get_header(message.headers, "Info-Package") != "g.3gpp.mcptt-info")
                    : (message.from_uri != service() || asserted_identity(message) != service())) {
     response.status_code = 403;
     return response;
@@ -263,8 +290,24 @@ SipResponse Client::priority_notice(const SipMessage &message) {
   const bool live = info.calling_group == (monitored_call ? call_group_ : group());
   const bool waiting = !live && monitored_call && info.calling_group == group();
   const bool other = !live && !waiting && monitoring(info.calling_group);
-  if (info.request_uri != user() || (!live && !waiting && !other)) {
+  // TS 24.379 clauses 12.1.1.1 and 12.1.1.2: the receipt of this client's own alert request sent to a group that is
+  // neither the selected nor a monitored one (the <EmergencyAlert> "DedicatedGroup" of clause 12.1.1.1 4) a) i) A)).
+  const bool own_receipt_elsewhere = !live && !waiting && !other && info.alert_received == true &&
+                                     info.client_id == client_id() && !alert_pending_group_.empty() &&
+                                     info.calling_group == alert_pending_group_;
+  if (info.request_uri != user() || (!live && !waiting && !other && !own_receipt_elsewhere)) {
     response.status_code = 403;
+    return response;
+  }
+  // TS 24.379 clause 6.3.3.3 (its last list) and annex F.1.3 n): the controlling function's SIP INFO request in the
+  // dialog of a group call that went ahead without all required members (2xx with warning 111), with a
+  // <non-acknowledged-user> element for each "of the invited members that have not sent a SIP 200 (OK) response":
+  // answered 200 (OK) and shown to the user. It carries no priority indication and changes no group state.
+  if (in_call_info && !info.non_acknowledged_users.empty()) {
+    if (!status_.contains("acknowledged_call") || !status_["acknowledged_call"].is_object())
+      status_["acknowledged_call"] = Json::object();
+    status_["acknowledged_call"]["non_acknowledged_users"] = info.non_acknowledged_users;
+    event("non_acknowledged_users", {{"group", info.calling_group}, {"users", info.non_acknowledged_users}});
     return response;
   }
   if (info.broadcast == true) {
@@ -287,7 +330,50 @@ SipResponse Client::priority_notice(const SipMessage &message) {
   }
   // TS 24.379 clause 12.1.1.2: the receipt completes the pending alert request of its group, whichever state the
   // group's notices update.
-  if (info.alert_received == true && info.alert && info.calling_group == alert_pending_group_) alert_pending_.clear();
+  // The receipt of an in-progress emergency group state cancellation sent with this user's alert cancellation (clause
+  // 12.1.1.5 6), 2) and 3); <emergency-ind-rcvd>) completes the alert cancellation ("MEA 4") as well.
+  if ((info.alert_received == true || (info.emergency_received == true && alert_pending_ == "cancel")) && info.alert &&
+      info.calling_group == alert_pending_group_)
+    alert_pending_.clear();
+  // TS 24.379 clause 6.2.8.1.13 (an INFO in the dialog of this client's priority group call): 2) a) with the alert
+  // "MEA 2: emergency-alert-confirm-pending" (a 2xx with warning 149, clause 6.2.8.1.4 1) b)), and 4) with "MEA 4:
+  // Emergency-alert-cancel-pending" (a cancel without <originated-by>, clause 6.2.8.1.3): <alert-ind> "true" sets "MEA
+  // 3: emergency-alert-initiated", "false" "MEA 1: no-alert".
+  bool settled = false;
+  if (in_call_info && info.alert && (alert_pending_ == "call" || alert_pending_ == "cancel")) {
+    own_alert_initiated_ = *info.alert;
+    if (*info.alert)
+      alerts_.insert(user());
+    else
+      alerts_.erase(user());
+    alert_pending_.clear();
+    settled = true;
+  }
+  // TS 24.379 annex G.5 with clause 12.1.1.3 1) and 2) b): a notice never starts this client's own alert, even one in
+  // this user's name; only a cancellation naming this user (or the receipt of its own cancel) ends it ("MEA 1").
+  // TS 24.379 clause 12.1.1.3 2) b) with annex G.1: a cancellation whose <originated-by> is this user's MCPTT ID, sent
+  // by another (authorised) user, sets "MEA 1: no-alert" and clears the MCPTT emergency state; the user is told
+  // (2) a): the group, the originator and the cancelling user).
+  // TS 24.379 clause 12.1.1.5 2) and 3): the controlling function's receipt of an in-progress emergency group state
+  // cancellation (<emergency-ind-rcvd> "true", clause 12.1.3.3 2) h) to j)) carries the <alert-ind> of the alert
+  // cancellation sent with it, without <alert-ind-rcvd>: it is this client's receipt as much as one with
+  // <alert-ind-rcvd> (clauses 12.1.3.1 4) b) v), 12.1.3.2 2) h)).
+  if (!settled && info.alert && (info.calling_group == group() || info.calling_group == alert_pending_group_)) {
+    const bool receipt = info.alert_received == true || info.emergency_received == true;
+    const auto effect = client_rules::alert_notice_effect(own_alert_initiated_, info.alert, info.emergency, receipt,
+                                                          info.originated_by, info.calling_user, user());
+    own_alert_initiated_ = effect.own_alert;
+    if (effect.clear_emergency && emergency_state_) {
+      emergency_state_ = false;
+      event("emergency_state_cleared", {{"by", effect.cancelled_by_other ? "authorised-user" : "initiator"}});
+    }
+    if (effect.cancelled_by_other) {
+      status_["own_alert_cancelled"] = {
+          {"group", info.calling_group}, {"originator", info.originated_by}, {"from", info.calling_user}};
+      event("own_alert_cancelled", status_["own_alert_cancelled"]);
+    }
+  }
+  if (own_receipt_elsewhere) return response; // no group state of this client's to update
   if (!live) {
     auto &state = waiting ? *selected_priority_ : monitored_state_[info.calling_group];
     priority_into(state, info, message_location(message));
@@ -295,6 +381,9 @@ SipResponse Client::priority_notice(const SipMessage &message) {
     return response;
   }
   update_priority(info, message_location(message));
+  // TS 24.379 clause 12.1.1.3 4) c) (and 2) c) ii), with <alert-ind> "false"): a notification with <emergency-ind>
+  // "false" sets "MEGC 1: emergency-gc-capable".
+  if (message.method == "MESSAGE" && info.emergency == false) emergency_call_granted_ = false;
   if (message.method == "INFO")
     status_["priority_corrections_received"] = status_.value("priority_corrections_received", 0u) + 1;
   return response;
@@ -320,9 +409,12 @@ SipResponse Client::incoming_clear_info(const SipMessage &message) {
     }
     return mcdata_com_release_received(message);
   }
-  if (mcdata_enabled() && message.from_uri == mcdata_service() &&
-      get_header(message.headers, "Info-Package") == "g.3gpp.mcdata-info") {
-    // TS 24.282 clause 6.2.8.1.13: the controlling function corrects the priority of this session.
+  // TS 24.282 clause 6.2.8.1.13 (group) names the package g.3gpp.mcdata-info, as the controlling function sends it
+  // (clause 6.3.7.1.10 2)); clause 6.2.8.3.7 (one-to-one) writes g.3gpp.mcdatainfo (SPEC_DEFECTS_24282 D-137): both.
+  if (const auto package = get_header(message.headers, "Info-Package");
+      mcdata_enabled() && message.from_uri == mcdata_service() &&
+      (package == "g.3gpp.mcdata-info" || package == "g.3gpp.mcdatainfo")) {
+    // TS 24.282 clauses 6.2.8.1.13 and 6.2.8.3.7: the controlling function corrects the priority of this session.
     if (asserted_identity(message) != mcdata_service() || message.dialog_id != mcdata_media_dialog_ ||
         mcdata_media_dialog_.empty()) {
       response.status_code = 403;
@@ -357,7 +449,12 @@ SipResponse Client::mcvideo_call_info(const SipMessage &message) {
   if (mcvideo_call_->type == "private" && get_header(message.headers, "Info-Package") == "g.3gpp.mcvideo-info" &&
       (info.alert || info.emergency || info.imminent_peril))
     mcvideo_private_alert_info(info);
-  mcvideo_note_priority(info);
+  // TS 24.281 clause 6.2.8.1.13: the same INFO in the dialog of a priority group call (prearranged or chat).
+  if ((mcvideo_call_->type == "prearranged" || mcvideo_call_->type == "chat") &&
+      get_header(message.headers, "Info-Package") == "g.3gpp.mcvideo-info" &&
+      (info.alert || info.emergency || info.imminent_peril))
+    mcvideo_group_priority_info(info);
+  mcvideo_note_call_priority(info);
   return response;
 }
 
@@ -453,6 +550,9 @@ SipResponse Client::incoming_clear_notify(const SipMessage &message) {
     return mcdata_conference_notify(message);
   // TS 24.379 clause 9A.2.1.3: this user's functional alias status.
   if (!message.dialog_id.empty() && message.dialog_id == alias_status_dialog_) return alias_status_notify(message);
+  // TS 24.379 clause 9A.2.1.3 step 2a: the users of a functional alias.
+  if (!message.dialog_id.empty() && alias_user_dialogs_.contains(message.dialog_id))
+    return alias_users_notify(message);
   if (get_header(message.headers, "Event") == "conference") return conference_notify(message);
 
   // TS 24.282 clause 22.2.1.3: this user's MCData functional alias status.
@@ -513,6 +613,9 @@ SipResponse Client::group_key_notify(const SipMessage &message) {
         extra != extra_key_subscriptions_.end() && extra->second == message.dialog_id) {
       extra_key_refresh_at_.erase(message.dialog_id);
       extra_key_subscriptions_.erase(extra);
+      // A broadcast group's GMK is asked for again only by its next invitation.
+      broadcast_key_groups_.erase(found->second);
+      schedule([this, group = found->second] { call_key_wait_done(group, false); });
     }
     key_subscriptions_.erase(found);
     return response;
@@ -537,7 +640,7 @@ SipResponse Client::group_key_notify(const SipMessage &message) {
     return properties && properties->expiry_unix_seconds != 0 && properties->expiry_unix_seconds <= now;
   });
   while (group_keys_.size() > 16) group_keys_.erase(group_keys_.begin());
-  const auto in_use = key_group_of(call_group_.empty() ? group() : call_group_);
+  const auto in_use = call_key_group_of(call_group_.empty() ? group() : call_group_);
   if (key_group == in_use) protection_.set_group(key);
   status_["group_key_notifications"] = status_.value("group_key_notifications", 0ULL) + 1;
   if (selected) {
@@ -546,6 +649,9 @@ SipResponse Client::group_key_notify(const SipMessage &message) {
     if (desired_affiliation_ && !affiliated_) schedule([this] { affiliate(); });
   }
   event("group_key_installed", {{"group_id", key_group}, {"key_id", key.csb_id}, {"selected", key_group == in_use}});
+  // TS 33.180 clauses 7.3.4 and 7.3.5: the broadcast hierarchy call that waited for this group's GMK is answered.
+  if (call_key_wait_ && call_key_wait_->key_group == key_group)
+    schedule([this, key_group] { call_key_wait_done(key_group, true); });
   return response;
 }
 
@@ -675,12 +781,23 @@ SipResponse Client::affiliation_notify(const SipMessage &message) {
     if (affiliation.groups[index] == group() && client_rules::counts_as_affiliated(state)) affiliated_ = true;
   }
   event("affiliation_status", {{"affiliated", affiliated_}});
+  // TS 24.379 clause 10.1.1.2.1.1 p5 3): the NOTIFY for the affiliation a remotely initiated call refused 403 "120"
+  // asked for (its <p-id>, clause 9.3.1.2): A) whether the user is affiliated to the targeted group decides B) or 4).
+  if (remote_call_affiliation_ && !affiliation.publication_id.empty()) {
+    const auto targeted = remote_call_affiliation_->group;
+    // A group left out of the per-user affiliation information is not affiliated (clause 9.3.1.2 7)).
+    remote_call_affiliation_outcome(affiliation.publication_id, true,
+                                    affiliation_statuses_.contains(targeted) &&
+                                        client_rules::counts_as_affiliated(affiliation_statuses_.value(targeted, "")));
+  }
   // TS 24.379 clause 10.1.4.2.2 step 1 c): the NOTIFY for the affiliation a remote group selection asked for.
   if (const auto &pending = mcptt_procedures_.selection_pending;
       pending.is_object() && !affiliation.publication_id.empty()) {
     const auto group = pending.value("group", std::string{});
+    // A group left out of the per-user affiliation information is not affiliated (clause 9.3.1.2 7)).
     selection_affiliation_notified(mcptt_service, affiliation.publication_id,
-                                   client_rules::counts_as_affiliated(affiliation_statuses_.value(group, "")));
+                                   affiliation_statuses_.contains(group) &&
+                                       client_rules::counts_as_affiliated(affiliation_statuses_.value(group, "")));
   }
   return response;
 }
@@ -753,13 +870,19 @@ SipResponse Client::incoming_clear_invite(const SipMessage &message) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 11.1.1.2.1.3: the other party upgraded or cancelled the emergency private call.
+// TS 24.379 clause 11.1.1.2.1.3: a re-INVITE for the existing private call. Items 1) and 2) apply only "if" its
+// MCPTT-Info carries <emergency-ind> (the other party upgraded or cancelled the emergency private call); item 5)
+// "shall accept the SIP re-INVITE request" whatever else it carries: a re-INVITE without <emergency-ind>, such as the
+// transferring user's of clause 11.1.8.2.3 3) a) (<transfer-announced-ind> "true", item 5A)) or a hold (RFC 5359
+// section 2.1), is accepted as well. Refused (488): one with no SDP offer to answer (items 6), 7)), or whose MCPTT-Info
+// does not name this private call (another user, a group, a non-private session type, an imminent peril call).
 SipResponse Client::private_call_reinvite(const SipMessage &message) {
   SipResponse response;
   response.status_code = 200;
   auto info = message_info(message);
-  if (!message.remote_media || !remote_ || info.request_uri != user() || info.session_type != "private" ||
-      !info.calling_group.empty() || !info.emergency || info.imminent_peril) {
+  if (!message.remote_media || !remote_ || (!info.request_uri.empty() && info.request_uri != user()) ||
+      (!info.session_type.empty() && info.session_type != "private" && info.session_type != "first-to-answer") ||
+      !info.calling_group.empty() || info.imminent_peril) {
     response.status_code = 488;
     return response;
   }
@@ -774,7 +897,14 @@ SipResponse Client::private_call_reinvite(const SipMessage &message) {
   }
   update_private_priority(info);
   response.local_media = answer_media(*message.remote_media);
-  name_transfer_dialog(response, message, info);
+  // RFC 3264 section 6.1: the answer to a "sendonly" offer (a hold, RFC 5359 section 2.1) is "recvonly", to a
+  // "recvonly" one "sendonly", to an "inactive" one "inactive".
+  const auto &offered = message.remote_media->direction;
+  response.local_media->direction = offered == "sendonly"   ? "recvonly"
+                                     : offered == "recvonly" ? "sendonly"
+                                     : offered == "inactive" ? "inactive"
+                                                             : response.local_media->direction;
+  name_transfer_dialog(response, message, info, true);
   return response;
 }
 
@@ -805,6 +935,12 @@ SipResponse Client::group_call_reinvite(const SipMessage &message) {
   }
   local_.floor_priority = message.remote_media->floor_priority;
   update_priority(info, message_location(message));
+  // TS 24.379 clauses 10.1.1.2.1.6 3) b) ii) B) and 10.1.2.2.1.2 3) b) ii) B): <emergency-ind> "false", <alert-ind>
+  // "false" and <originated-by> this user's MCPTT ID: "MEA 1: no-alert".
+  if (info.emergency == false && info.alert == false && !info.originated_by.empty() && info.originated_by == user()) {
+    own_alert_initiated_ = false;
+    alert_pending_.clear();
+  }
   response.local_media = answer_media(*message.remote_media);
   return response;
 }
@@ -841,9 +977,18 @@ SipResponse Client::incoming_group(const SipMessage &message) {
   const auto mode = answer_mode_value(get_header(message.headers, "Answer-Mode"));
   // TS 33.180 clauses 7.3.4 and 7.3.5 (a broadcast group's own GMK), 7.3.11 and 7.3.12 (a regroup's preconfigured
   // group's GMK) and 7.4.2: the call is keyed with the GMK of its group; a protected call whose GMK this client does
-  // not hold is refused, not keyed with another group's.
+  // not hold is refused, not keyed with another group's. The broadcast group of a hierarchy call, known only from the
+  // invitation, has its GMK asked for now; the call is answered once it is installed (await_broadcast_key).
   const auto key_call_group = via_hierarchy || via_regroup || via_monitor ? info.calling_group : group();
   if (protected_media() && !select_call_key(key_call_group)) {
+    if (via_hierarchy && await_broadcast_key(message, info.calling_group)) {
+      // RFC 3261 section 21.1.5: 183 (Session Progress) "conveys information about the progress of the call".
+      // The SDP answer comes with the 200 (OK): the engine keeps the dialog for SipEngine::answer (deferred).
+      response.status_code = 183;
+      response.reason = "Session Progress";
+      response.deferred = true;
+      return response;
+    }
     response.status_code = 488;
     return response;
   }
@@ -862,6 +1007,16 @@ SipResponse Client::incoming_group(const SipMessage &message) {
   local_.octet_aligned = message.remote_media->octet_aligned;
   call_type_ = info.session_type == "chat" ? "chat" : info.broadcast == true ? "broadcast" : "prearranged";
   call_group_ = via_hierarchy || via_regroup || via_monitor ? info.calling_group : std::string{};
+  // TS 24.380 clause 6.2.4.2.3: the terminating floor participant of the call established "1. shall create an
+  // instance of a 'Floor participant state transition diagram for basic operation'; and 2. shall enter the 'U: has no
+  // permission' state" (as for a terminating private or ad hoc call): nothing of an earlier participant carries over.
+  floor_sequence_.reset();
+  floor_timers_ = participant_timers();
+  // TS 24.379 clause 16.2.1.2 1): the regroup's in-progress emergency state, as its call says (clause 10.1.1.2.1.2 4)).
+  if (info.emergency && regroups_.contains(info.calling_group)) {
+    regroups_[info.calling_group]["emergency"] = *info.emergency;
+    status_["regroups"] = regroups_;
+  }
   status_["calling_functional_alias"] = info.functional_alias;
   response.local_media = answer_media(*message.remote_media);
   remember_session(message.headers);
@@ -912,6 +1067,16 @@ SipResponse Client::incoming_private(const SipMessage &message, const McpttInfo 
   const bool replacing = std::exchange(replacing_call_, false);
   if (!authorized_ || !dialog_.empty() || std::time(nullptr) >= expires_) {
     response.status_code = 486;
+    // Steps 1) a) and 2) (8) c) for a first-to-answer call: 486): a client busy in another call rejects the INVITE
+    // with "appropriate reject code [...] and warning texts as specified in clause 4.4.2", or "with SIP 480
+    // (Temporarily unavailable) response not including warning texts if the user is authorised to restrict the
+    // reason for failure according to <allow-failure-restriction>" (not a first-to-answer call: step 8) c)).
+    if (!dialog_.empty()) {
+      if (failure_restricted() && info.session_type != "first-to-answer")
+        response.status_code = 480;
+      else
+        response.headers = {{"Warning", busy_warning}};
+    }
     return response;
   }
   if (info.request_uri != user() || info.calling_user.empty() || info.calling_user == user() ||
@@ -989,6 +1154,7 @@ SipResponse Client::incoming_private(const SipMessage &message, const McpttInfo 
     response.reason = "Ringing";
   }
   status_["call_state"] = manual ? "ringing" : "answering";
+  if (!manual) callback_call_answered(); // TS 24.379 clause 11.1.5.2.3: the 200 (OK) is sent now
   event("private_call_incoming", {{"calling_user", info.calling_user},
                                   {"commencement", manual ? "manual" : "automatic"},
                                   {"forced", !priv.empty()},
@@ -1022,25 +1188,35 @@ void Client::adopt_incoming_private(const SipMessage &message, const McpttInfo &
   status_["calling_functional_alias"] = info.functional_alias;
   status_["called_functional_alias"] = info.called_functional_alias;
   incoming_request_uri_ = info.request_uri;
-  incoming_forwarding_others_ = info.forwarding_other_list;
-  // TS 24.379 clause 11.1.5.2.3: a call from the user we asked to call back fulfils the request.
-  if (pccb_requesting_.value(info.calling_user, "") == "PCCB-I3: confirmed") pccb_requesting_.erase(info.calling_user);
+  // TS 24.379 annex F.1.3 w): the <uri-entry> of each entry of the <forwarding-other-list> (absent: none).
+  incoming_forwarding_others_.clear();
+  if (info.forwarding_other_list)
+    for (const auto &entry : *info.forwarding_other_list) incoming_forwarding_others_.push_back(entry.uri);
+  // TS 24.379 clause 11.1.5.2.3: a call from the user we asked to call back fulfils the request once its 200 (OK) is
+  // sent (callback_call_answered: below for automatic commencement, on the user's answer for manual).
 }
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 6.2.3.1.1 step 7a, clause 6.2.3.2.1 and clause 11.1.1.2.1.3 step 5A: the answer to a call
 // announcing a transfer names this dialog (Call-ID, the caller's from-tag and our to-tag). It is the only MCPTT
-// information a 200 (OK) of the MCPTT client carries; the invitation's is not echoed.
-void Client::name_transfer_dialog(SipResponse &response, const SipMessage &message, const McpttInfo &info) {
+// information a 200 (OK) of the MCPTT client carries; the invitation's is not echoed. An initial INVITE's to-tag is
+// known once the stack answers (dialog_parts); a re-INVITE's dialog has its tags already (its 200 (OK) carries the
+// to-tag this client set), and the stack's answer to a re-INVITE offer takes the parts only.
+void Client::name_transfer_dialog(SipResponse &response, const SipMessage &message, const McpttInfo &info,
+                                  bool reinvite) {
   if (info.service.contains("transfer-announced-ind") && info.service.at("transfer-announced-ind") == "true") {
-    response.parts.clear();
-    response.dialog_parts = [call_id = message.call_id](std::string_view local, std::string_view remote) {
+    const auto value = [call_id = message.call_id](std::string_view local, std::string_view remote) {
       McpttInfo named;
       // TS 24.379 annex F.1.3 ad): "the Call-ID [...], the from-tag, and the to-tag [...] The delimiter [...] is the
       // semicolon (;)".
       named.service["replaces-header-value"] = call_id + ";" + std::string(remote) + ";" + std::string(local);
       return info_parts(named);
     };
+    response.parts.clear();
+    if (const auto ids = reinvite ? sip_.dialog_identifiers(message.dialog_id) : std::nullopt)
+      response.parts = value(ids->local_tag, ids->remote_tag);
+    else
+      response.dialog_parts = value;
   }
 }
 
@@ -1053,6 +1229,15 @@ SipResponse Client::incoming_ambient(const SipMessage &message, const McpttInfo 
   response.status_code = 200;
   if (!authorized_ || !dialog_.empty() || std::time(nullptr) >= expires_) {
     response.status_code = 486; // step 1a
+    // Step 2) a) i): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2"; ii): "a SIP
+    // 480 (Temporarily unavailable) response not including warning texts if the user is authorised to restrict the
+    // reason for failure according to <allow-failure-restriction>".
+    if (!dialog_.empty()) {
+      if (failure_restricted())
+        response.status_code = 480;
+      else
+        response.headers = {{"Warning", busy_warning}};
+    }
     return response;
   }
   const auto type = info.ambient_listening_type;
@@ -1131,15 +1316,34 @@ SipResponse Client::incoming_adhoc(const SipMessage &message, const McpttInfo &i
   response.status_code = 200;
   if (!authorized_ || !dialog_.empty() || std::time(nullptr) >= expires_) {
     response.status_code = 486;
+    // Steps 1) a), 2): "an appropriate reject code [...] and warning texts as specified in clause 4.4.2 or with SIP
+    // 480 (Temporarily unavailable) response not including warning texts if the user is authorised to restrict the
+    // reason for failure".
+    if (!dialog_.empty()) {
+      if (failure_restricted())
+        response.status_code = 480;
+      else
+        response.headers = {{"Warning", adhoc_busy_warning}};
+    }
     return response;
   }
-  if (info.request_uri != user() || info.calling_group.empty() || info.calling_user.empty() ||
-      info.calling_user == user() || !message.remote_media || info.emergency || info.alert ||
-      info.imminent_peril == false || info.adhoc_emergency == false || (info.adhoc_emergency && info.imminent_peril)) {
+  // TS 24.379 clause 17.2.2.1.2 1) c), 2): an invitation refused for its content is answered with a reject code and a
+  // clause 4.4.2 warning text. The inviting user's MCPTT ID is only displayed ("may", step 5b)): an INVITE without
+  // <mcptt-calling-user-id> is not refused for it.
+  if (info.request_uri != user() || info.calling_group.empty() ||
+      (!info.calling_user.empty() && info.calling_user == user()) || !message.remote_media || info.emergency ||
+      info.alert || info.imminent_peril == false || info.adhoc_emergency == false ||
+      (info.adhoc_emergency && info.imminent_peril)) {
     response.status_code = 488;
+    response.headers = {{"Warning", adhoc_invalid_warning}};
     return response;
   }
   adhoc_priority_ = info.adhoc_emergency == true ? "emergency" : info.imminent_peril == true ? "imminent" : "normal";
+  // TS 24.379 clause 17.2.2.1.2 4) <adhoc-emergency-ind> "true": b) "MEAG 2: in-progress", c) "MIAGC 1" and "MIAG 1";
+  // 5) <imminentperil-ind> "true": b) "MIAG 2: in-progress". The ad hoc group is new with the call.
+  adhoc_states_ = {};
+  if (adhoc_priority_ == "emergency") adhoc_states_.meag = 2;
+  if (adhoc_priority_ == "imminent") adhoc_states_.miag = 2;
   adhoc_broadcast_ = info.broadcast == true;
   status_["adhoc_broadcast"] = adhoc_broadcast_;
   status_["calling_functional_alias"] = info.functional_alias;
@@ -1151,6 +1355,7 @@ SipResponse Client::incoming_adhoc(const SipMessage &message, const McpttInfo &i
     call_group_.clear();
     restore_group_key();
     response.status_code = 488;
+    response.headers = {{"Warning", adhoc_security_warning}};
     return response;
   }
   // RFC 5373 section 2: an answer-mode value other than Auto and Manual is ignored.

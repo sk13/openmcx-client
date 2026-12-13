@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// MCX Admin activation of the client's configuration from a one-time activation URL (OpenMCX, not 3GPP):
+// MCX Admin activation of the client's configuration from a one-time activation URL (OpenMCS, not 3GPP):
 // the declarations of activation.cpp.
 //
 // Specifications: TS 24.482 V19.1.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19).
@@ -29,7 +29,7 @@ inline nlohmann::json oauth_settings(const nlohmann::json &cfg) {
 // server -> "address:port" where this client reaches it; empty without one.
 HttpAddressMap address_map(const nlohmann::json &cfg);
 // TS 33.180 clause 6.1.1 (TS 33.310 clause 6.1.1): the configuration's CRL file ("tls.crl_file", PEM) that every
-// HTTPS request checks the server's certificate chain against; empty without one.
+// HTTPS request and the SIP TLS flow check the server's certificate chain against; empty without one.
 std::string crl_file(const nlohmann::json &cfg);
 // TS 24.482 annex A.2.1.2: the configuration's home HTTP proxy ("http.proxy", an https URI; empty without one) that
 // every HTTP request except the IdMS's goes through. "http.tunnel_auth" names the TLS tunnel authentication method:

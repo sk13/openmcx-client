@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.security
@@ -220,7 +220,7 @@ object KmsDocuments {
         if (keys.periodNumber != kms.periodNumber(nowNtp)) throw KeyError("identity key period mismatch")
         // TS 33.180 annex F.2.1.1 does not say which UID form enters ECCSI and SAKKE (spec defect, reported, see
         // UidForm): with detection the 32 octets first (the ETSI test suite's reading, as the Linux client), then the
-        // base64 text (OpenMCX's form). The RFC 6507 5.1.2 and RFC 6508 6.1.2 checks are made in either case; a key set
+        // base64 text (OpenMCS's form). The RFC 6507 5.1.2 and RFC 6508 6.1.2 checks are made in either case; a key set
         // valid in neither form is refused.
         fun valid(id: ByteArray) = Eccsi(kms.kpak).validate(id, keys.ssk, keys.pvt) && Sakke(kms.z).validate(id, keys.rsk)
         if (detectUidForm && valid(Mikey.uidDigest(user, kms, nowNtp)))
@@ -352,12 +352,44 @@ class KeyClient(private val http: HttpClient, kmsUri: String, val identity: Stri
     /** When this identity's keys expire (Unix seconds): the end of the key period. */
     fun periodEnd(): Long { val k = kms!!; return (keys!!.periodNumber + 1) * k.period + k.offset - Mikey.NTP_EPOCH }
 
-    /** A new CSK for the server [recipient] (TS 33.180 9.4), and its I_MESSAGE in base64. */
-    suspend fun makeCsk(recipient: String): Pair<KeyMessage, String> {
+    /** The length of the KMS's key period, seconds (TS 33.180 clause 5.3.1.2, annex F.2.1.1 UserKeyPeriod). */
+    fun keyPeriodS(): Long = kms?.period ?: 0
+
+    /**
+     * A new CSK for the server [recipient] (TS 33.180 clause 5.4, 9.4), and its I_MESSAGE in base64. Annex E.6.10
+     * bounds a CSK's use by its own Expiry time only: it is the end of the identity key period, and for a CSK that
+     * replaces one before its Expiry time ([outliveUnix], that Expiry time; clause 9.2.1.4) the end of the key period
+     * that contains that time, so that the renewal does not expire with the key it replaces (the Linux client's
+     * KeyClient::make_csk).
+     */
+    suspend fun makeCsk(recipient: String, outliveUnix: Long = 0): Pair<KeyMessage, String> {
         val (k, id) = current()
         val now = Mikey.nowNtp()
-        val key = Mikey.newKey(2, now, KeyProperties(2, 1, now - Mikey.NTP_EPOCH, periodEnd()))
+        val key = Mikey.newKey(2, now, KeyProperties(2, 1, now - Mikey.NTP_EPOCH,
+            KeyUse.cskExpiry(outliveUnix, k.period, k.offset, periodEnd())))
         return key to java.util.Base64.getEncoder().encodeToString(Mikey.create(k, id, recipient, key, profile))
+    }
+
+    /**
+     * TS 33.180 clauses 5.8 and 9.2.1.4 (TS 24.379 and TS 24.281 clause 7.2.5): opens a CSK key download from the
+     * participating function [expected] (its initiator, authenticated: steps 1 a) to d)), encrypted to this identity
+     * (clause 5.8.1); the key must be a CSK that may be used now ([KeyUse.requireCsk]); each CSK is accepted once.
+     */
+    suspend fun acceptCsk(expected: String, encoded: String): KeyMessage {
+        val message = decode(encoded)
+        val (k, id) = current()
+        val now = Mikey.nowNtp()
+        val key = Mikey.open(k, id, expected, message, now, profile, skew, warn = warn)
+        KeyUse.requireCsk(key, now - Mikey.NTP_EPOCH)
+        synchronized(received) {
+            received.entries.removeAll { it.value <= now }
+            val tag = "csk:$expected:${key.csbId}"
+            if (tag in received) throw KeyError("duplicate or replayed CSK")
+            // Remembered until it expires, or for the timestamp window (RFC 3830 5.4) when it has no Expiry time.
+            val expiry = key.properties?.expiry?.takeIf { it != 0L }?.plus(Mikey.NTP_EPOCH)
+            received[tag] = expiry ?: (key.ntpSeconds + 2 * skew)
+        }
+        return key
     }
 
     /** A new PCK for [recipient] (TS 33.180 7.4), and its I_MESSAGE in base64 for a=key-mgmt. */
@@ -365,6 +397,29 @@ class KeyClient(private val http: HttpClient, kmsUri: String, val identity: Stri
         val (k, id) = current()
         val key = Mikey.newKey(1, Mikey.nowNtp())
         return key to java.util.Base64.getEncoder().encodeToString(Mikey.create(k, id, recipient, key))
+    }
+
+    /**
+     * TS 33.180 clause 5.2.8.3: whether this client holds the certificate of the KMS [uri] (the KMS URI of its
+     * documents, `kms_id`, or its address): only its own KMS's here, no KMS CertCache of other KMSs being fetched.
+     */
+    override fun knowsKms(uri: String): Boolean = uri.trimEnd('/').let { it == kmsId.trimEnd('/') || it == kmsUri || it == kms?.kmsUri?.trimEnd('/') }
+
+    /** The KMS URI this client's documents carry (TS 24.281 §6.2.8.3.9 1) b): the initial configuration's <kms>). */
+    override val ownKmsUri: String get() = kmsId
+    override suspend fun makePckAt(recipient: String, recipientKms: String, mislabelled: String?) = makePck(recipient, recipientKms, mislabelled)
+
+    /**
+     * A new PCK for [recipient] keyed to the KMS [recipientKmsUri] (TS 24.281 §10.2.2.2.1 step 8 d), TS 33.180 annex
+     * E.2: IDRkmsr), which must be one this client knows ([knowsKms]). Debug builds may name the receiver KMS
+     * [mislabelled] as another URI, the key still under this KMS, to see the server's KMS Redirect Response.
+     */
+    suspend fun makePck(recipient: String, recipientKmsUri: String, mislabelled: String? = null): Pair<KeyMessage, String> {
+        if (!knowsKms(recipientKmsUri)) throw KeyError("no KMS certificate for $recipientKmsUri")
+        val (k, id) = current()
+        val key = Mikey.newKey(1, Mikey.nowNtp())
+        val receiver = mislabelled?.let { k.copy(kmsUri = it) } ?: k
+        return key to java.util.Base64.getEncoder().encodeToString(Mikey.create(k, id, recipient, key, recipientKms = receiver))
     }
 
     /** Open a PCK offered by [expected] (its initiator, authenticated), refusing a replay; key parameters allowed. */
@@ -501,6 +556,31 @@ object KeyUse {
         val p = key.properties ?: return
         if (p.status and 1L == 0L) throw KeyError("key revoked")
         if (p.expiry != 0L && nowUnix >= p.expiry) throw KeyError("key expired")
+    }
+
+    /**
+     * TS 33.180 annex E.6.10: the Expiry time of a new CSK (Unix seconds): the end of the identity key period
+     * ([identityEndUnix]), and for a CSK that must outlive [outliveUnix] (a renewal, clause 9.2.1.4) the end of the KMS
+     * key period ([periodS], offset [offsetNtp] in NTP seconds) that contains that time, whichever is later (the Linux
+     * client's KeyClient period_end_unix). 0: nothing to outlive.
+     */
+    fun cskExpiry(outliveUnix: Long, periodS: Long, offsetNtp: Long, identityEndUnix: Long): Long {
+        val ntp = outliveUnix + Mikey.NTP_EPOCH
+        if (outliveUnix == 0L || ntp < offsetNtp || periodS <= 0) return identityEndUnix
+        return maxOf(identityEndUnix, ((ntp - offsetNtp) / periodS + 1) * periodS + offsetNtp - Mikey.NTP_EPOCH)
+    }
+
+    /**
+     * TS 33.180 clause 9.2.1.4: a key download carries a CSK, told by the 4 most significant bits of its CSK-ID (purpose
+     * tag 2, annex G), with Key Type CSK (annex E.6.11) when it has key parameters, and it may be used now (annexes
+     * E.6.4, E.6.9 and E.6.10; without key parameters it has no Expiry time). Throws otherwise.
+     */
+    fun requireCsk(key: KeyMessage, nowUnix: Long) {
+        if (key.purpose != 2 || (key.properties != null && key.properties.type != 2)) throw KeyError("received key is not a CSK")
+        val p = key.properties ?: return
+        val activation = if (p.activation != 0L) p.activation else key.ntpSeconds - Mikey.NTP_EPOCH
+        if (p.status and 1L == 0L || nowUnix < activation || (p.expiry != 0L && nowUnix >= p.expiry))
+            throw KeyError("key inactive, expired or revoked")
     }
 
     /**

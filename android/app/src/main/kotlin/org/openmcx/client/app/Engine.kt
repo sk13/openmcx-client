@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.app
@@ -15,7 +15,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.openmcx.client.app.attachments.AttachmentFiles
@@ -32,6 +34,8 @@ import org.openmcx.client.client.McxClient
 import org.openmcx.client.http.Endpoints
 import org.openmcx.client.http.SocketFileHttpClient
 import org.openmcx.client.http.SocketHttpClient
+import org.openmcx.client.security.CrlRevocation
+import org.openmcx.client.security.HttpCrlFetcher
 import org.openmcx.client.mcdata.ClientFdPeer
 import org.openmcx.client.mcdata.FdPolicy
 import org.openmcx.client.mcdata.FdRecord
@@ -88,6 +92,9 @@ object Engine {
     /** File distribution (attachments in Messages). */
     @Volatile var fd: FdService? = null
         private set
+    /** MCData over the media plane (MSRP): long SDS, SDS sessions, files (TS 24.282 §9.2.3, §9.2.4, §10.2.5). */
+    @Volatile var mcdataMedia: org.openmcx.client.mcdata.McdataMediaService? = null
+        private set
     /** Test audio in debug builds: WAV files in place of the microphone, received speech to files. */
     @Volatile var fileAudio: FileAudio? = null
         private set
@@ -136,9 +143,26 @@ object Engine {
         mcptt?.let { it.answerMode = if (on) "manual" else (client?.config?.mcptt?.answerMode ?: "automatic") }
         mcvideo?.let { it.answerMode = if (on) "manual" else (client?.config?.mcvideo?.answerMode ?: "automatic") }
         log.add("ring first for private calls: ${if (on) "on" else "off"}")
+        // TS 24.379 §7.2.3: the changed answer mode goes to the server in a settings-only PUBLISH.
+        publishSettings()
+    }
+
+    /** TS 24.379 §7.2.3: the MCPTT service settings (the current answer mode) to the server, when authorised. */
+    fun publishSettings() {
+        val c = client ?: return
+        if (!c.status.value.mcptt.authorised) return
+        scope.launch { runCatching { c.procedures?.settingsPublish() }.onFailure { log.add("settings PUBLISH: ${it.message}") } }
+    }
+
+    /** The forwarding target the Forward action offers first (TS 24.379 §11.1.9.2.1), kept across restarts. */
+    val forwardTarget = MutableStateFlow<String?>(null)
+    fun setForwardTarget(target: String?) {
+        forwardTarget.value = target
+        prefs?.edit()?.putString(FORWARD_TARGET, target)?.apply()
     }
 
     private const val RING_FIRST = "ring_first"
+    private const val FORWARD_TARGET = "forward_target"
     private const val KNOWN_ALIASES = "known_aliases:"
     private val _inCall = MutableStateFlow(false)
     /** True while a call is up: the service then declares the phoneCall and microphone types. */
@@ -153,12 +177,15 @@ object Engine {
         serverAddress = ServerAddress(Provisioning.hostOf(config), Provisioning.hostOf(provisioning.importedConfig()),
             provisioning.serverAddress != null)
         appContext = context.applicationContext
-        val ssl = provisioning.sslContext()
+        val endpoints = Endpoints.of(config.endpoints)
+        // TS 33.310 clauses 6.3.1, 7.1 and 7.6 (TS 33.180 clause 6.1.1): every TLS peer certificate that names a CRL
+        // distribution point is checked against its CRL, fetched over plain HTTP and cached (CrlRevocation).
+        val revocation = CrlRevocation(HttpCrlFetcher(endpoints), events = { kind, uri, detail -> log.add("$kind $uri: $detail") })
+        val ssl = provisioning.sslContext(revocation)
         val trace = File(context.filesDir, "sip-trace.log").also { traceFile = it }
         log.tracer = { direction, message ->
             runCatching { trace.appendText("----- ${java.time.Instant.now()} $direction\n$message\n") }
         }
-        val endpoints = Endpoints.of(config.endpoints)
         if (config.endpoints.isNotEmpty()) log.add("endpoints: ${config.endpoints}")
         // The functional aliases of this user's last user profile, so that Settings shows them while the servers cannot be
         // reached (the profile read at sign-in replaces them).
@@ -171,7 +198,7 @@ object Engine {
         val c = McxClient(scope, config, SocketHttpClient(ssl, endpoints, proxy = config.httpProxy),
             SocketConnector(config.sip.transport, ssl, endpoints = endpoints),
             log, browser = customTabBrowser(context.applicationContext), knownAliases = known,
-            idmsHttp = SocketHttpClient(provisioning.idmsSslContext(), endpoints),
+            idmsHttp = SocketHttpClient(provisioning.idmsSslContext(revocation), endpoints),
             // security.kms_via_proxy: through the home HTTP proxy (the test system's reading); direct otherwise.
             kmsHttp = SocketHttpClient(ssl, endpoints, proxy = config.httpProxy.takeIf { config.security?.kmsViaProxy == true }),
             // How to reach the SIP core, decided at each initial registration: IMS AKA with the card, SIP digest, or none.
@@ -192,10 +219,19 @@ object Engine {
             val service = McpttService(c, MediaCodecAmrWb, audio)
             prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
             if (prefs?.getBoolean(RING_FIRST, false) == true) service.answerMode = "manual"
+            forwardTarget.value = prefs?.getString(FORWARD_TARGET, null)
             val bridge = TelecomBridge(context, scope, service).also { telecom = it }
+            // TS 24.379 §11.1.5.2.2, §11.1.7.2.2 1): the requests the user is told of, and the outcomes of the user's own.
+            service.services.listener = { record -> notify.callService(record) }
+            // TS 24.379 §10.1.4.2.2 step 2 a): a remote group selection change makes its group the one selected here.
+            scope.launch { service.services.state.map { it.selectedGroup }.distinctUntilChanged().collect { g -> if (g != null) selectedGroup.value = g } }
             service.listener = object : CallListener {
                 override fun incoming(call: Call) { bridge.track(call); notify.incomingCall(call) }
                 override fun changed(call: Call) {
+                    // The listened-to user of an ambient listening call is told nothing of its progress (TS 24.379
+                    // §11.1.6.2.0; §11.1.6.2.1.2 remote-init, §11.1.6.2.1.1 200 (OK) 3) local-init): no Telecom call,
+                    // notification, location trigger or history entry. The foreground service keeps the microphone (inCall).
+                    if (call.hidden) { _inCall.value = service.calls.value.any { it.state != "released" }; return }
                     if (call.outgoing) bridge.track(call)
                     if (call.state != "ringing") notify.cancelIncoming(call)
                     notify.callChanged(call)
@@ -212,6 +248,12 @@ object Engine {
             }
             mcptt = service
             c.handlers += service
+            // TS 24.379 §8: the pre-established session the user asked for is made again on each new MCPTT authorisation.
+            scope.launch {
+                c.status.map { it.mcptt.authorisations }.distinctUntilChanged().collect { n ->
+                    if (n > 0) runCatching { service.preSession.resume() }
+                }
+            }
         }
         config.mcdata?.let {
             val service = McdataService(c)
@@ -228,23 +270,64 @@ object Engine {
             }
             mcdata = service
             c.handlers += service
+            // The media plane: the phone connects to the server's MSRP stream, or listens for it when the server connects
+            // (RFC 6135; TS 24.582 §6.1.1.2.1 2.b), TLS with the flow's keys (the TLS server of an msrps connection it accepts).
+            val media = org.openmcx.client.mcdata.McdataMediaService(scope, org.openmcx.client.mcdata.ClientMediaPeer(c), service,
+                org.openmcx.client.msrp.SocketMsrpConnector(ssl, endpoints),
+                acceptor = org.openmcx.client.msrp.SocketMsrpAcceptor(ssl))
+            media.fileDirectory = File(AttachmentFiles.fdDirectory(context), "media")
+            // RFC 4975 §14.4: the fingerprint of the certificate this phone presents on an msrps connection, in its msrps media.
+            media.fingerprint = ClientCredentials.certificate()?.let { org.openmcx.client.mcdata.MsrpMedia.fingerprint(it.encoded) }
+            // TS 24.282 §10.2.5.2.4 7)a): a file that is not a mandatory download waits for the user (Messages, or fd-media-answer).
+            media.fileDecision = { "ask" }
+            media.listener = object : org.openmcx.client.mcdata.MediaListener {
+                override fun alertCancelled(communication: org.openmcx.client.mcdata.MediaCommunication, originator: String, by: String?) {
+                    log.add("the MCData emergency alert of $originator was cancelled by ${by ?: "the server"}")
+                }
+                override fun changed(communication: org.openmcx.client.mcdata.MediaCommunication) {
+                    if (communication.kind == "fd" && !communication.outgoing && communication.state == "offered")
+                        log.add("file ${communication.fileName} offered by ${communication.peer} over the media plane")
+                    if (communication.kind == "fd" && communication.state in setOf("received", "delivered") && (communication.outgoing || !communication.forApplication))
+                        store.put(HistoryEntry("file", "media-${communication.startedAt}-${communication.id}", if (communication.outgoing) "out" else "in",
+                            communication.peer ?: communication.group, communication.group, "${communication.fileName} (media plane)", System.currentTimeMillis()))
+                }
+            }
+            service.media = media
+            mcdataMedia = media
+            // TS 24.282 §6.2.8.1.1 3)b): an emergency alert with an SDS session carries where the phone is.
+            // Without a recent fix the platform's current one is asked for briefly (Engine.currentLocation).
+            media.alertLocation = { lastPosition() ?: runCatching { currentLocation(context, 2_000) }.getOrNull() }
+            // TS 24.282 §18.3: the pre-established session the user asked for is made again once MCData is authorised
+            // on a new registration (kept by a target refresh when the participating function still has it).
+            scope.launch {
+                c.status.map { it.mcdata.authorisations }.distinctUntilChanged().collect { n ->
+                    if (n > 0) runCatching { media.preSession.resume() }
+                }
+            }
+            // Ahead of MCPTT, which would take any INVITE it does not recognise.
+            c.handlers.add(0, media)
             val files = FdService(scope, ClientFdPeer(c), it.fd, SocketFileHttpClient(ssl, endpoints, it.fd.transferTimeoutMs, config.httpProxy),
                 AttachmentFiles.fdDirectory(context), AttachmentStore(context))
+            files.applications = service.applications
+            files.threads = service.threads
             files.onOffer = { record ->
                 store.put(fileEntry(record))
                 notify.attachment(record)
             }
             fd = files
             c.handlers += files
+            // IP connectivity, enhanced status, the message store (TS 24.282 §20, §14, §21).
+            McdataExtras.start(c, scope, SocketHttpClient(ssl, endpoints, proxy = config.httpProxy))
         }
         config.mcvideo?.let {
-            val devices = AndroidVideo(context.applicationContext).also { v -> video = v }
+            val devices = AndroidVideo(context.applicationContext, testPattern = BuildConfig.DEBUG).also { v -> video = v }
             val service = McvideoService(c, devices, MediaCodecAmrWb, audio)
             val settings = prefs ?: context.getSharedPreferences("settings", Context.MODE_PRIVATE).also { p -> prefs = p }
             if (settings.getBoolean(RING_FIRST, false)) service.answerMode = "manual"
             service.listener = object : VideoCallListener {
                 override fun incoming(call: VideoCall) { notify.incomingVideoCall(call) }
                 override fun alert(alert: org.openmcx.client.mcvideo.VideoAlert) { alertsChanged() }
+                override fun priorityStates() { alertsChanged() }
                 override fun changed(call: VideoCall) {
                     if (call.state != "ringing") notify.cancelIncomingVideo(call)
                     notify.videoCallChanged(call)
@@ -259,9 +342,16 @@ object Engine {
                         if (call.outgoing) "out" else "in", call.peer, null, "video call: ${call.releaseReason ?: "ended"}", call.startedAt))
                 }
             }
+            service.groupSelection.listener = { record -> notify.callService(record) }
             mcvideo = service
             // Before MCPTT, which would take any INVITE it does not recognise.
             c.handlers.add(0, service)
+            // TS 24.281 §8: the pre-established session the user asked for is made again on each new MCVideo authorisation.
+            scope.launch {
+                c.status.map { it.mcvideo.authorisations }.distinctUntilChanged().collect { n ->
+                    if (n > 0) runCatching { service.preSession.resume() }
+                }
+            }
         }
         // Location reporting for each provisioned service, ahead of the services, which take any MESSAGE in a call.
         val services = buildList {
@@ -271,7 +361,7 @@ object Engine {
         }
         services.forEach { c.handlers.add(0, it); it.start() }
         locations = services
-        deviceLocation = org.openmcx.client.app.location.DeviceLocation(context.applicationContext, scope) { locations }.also { it.start() }
+        deviceLocation = org.openmcx.client.app.location.DeviceLocation(context.applicationContext, scope, { locations }) { p -> c.locationRules.position(p) }.also { it.start() }
         // Emergency alerts, ahead of the services too.
         val alertListener = object : org.openmcx.client.alert.AlertListener {
             override fun alert(alert: org.openmcx.client.alert.EmergencyAlert, active: Boolean) = alertsChanged()
@@ -291,12 +381,76 @@ object Engine {
             config.mcdata?.let { add(org.openmcx.client.alert.EmergencyAlerts(c, org.openmcx.client.location.LocationService.MCDATA, it.psi, it.userId)) }
             config.mcvideo?.let { add(org.openmcx.client.alert.EmergencyAlerts(c, org.openmcx.client.location.LocationService.MCVIDEO, it.psi, it.userId)) }
         }
-        val center = org.openmcx.client.app.alert.AlertCenter(alertHandlers, { mcvideo }) { service -> groupsOf(service) }
+        val center = org.openmcx.client.app.alert.AlertCenter(alertHandlers, { mcvideo }, { service -> groupsOf(service) },
+            mcdataAdhoc = { c.mcdataProfile?.allows("allow-activate-adhoc-group-emergency-alert") == true })
         alerts = center
         alertHandlers.forEach { h ->
             h.listener = alertListener
             h.position = { lastPosition() }
-            h.defaultGroup = { center.groupFor(h.service, selectedGroup.value) }
+            // TS 24.282 §16.2.1.5 -> §16.2.1.1 p3: for MCData the user has named no group.
+            h.defaultGroup = { if (h.service == org.openmcx.client.location.LocationService.MCDATA) h.alertTarget(null)
+                else center.groupFor(h.service, selectedGroup.value) }
+            // TS 24.379 §6.2.9.1 2) c): the alert's report as the service's location configuration asks for it.
+            h.emergencyReport = { locations.firstOrNull { it.service == h.service }?.emergencyAlertReport() }
+            if (h.service == org.openmcx.client.location.LocationService.MCVIDEO) mcvideo?.emergencyReport = h.emergencyReport
+            // TS 24.282 §6.3.7.1.2: the in-progress state of a group the user does not take part in sets MDEG / MDIG.
+            if (h.service == org.openmcx.client.location.LocationService.MCDATA) h.onGroupState = { group, user, emergency, imminent ->
+                mcdataMedia?.priority?.groupReceived(org.openmcx.client.mcdata.McdataInfo(callingGroupId = group, callingUserId = user,
+                    emergency = emergency, imminentPeril = imminent), config.mcdata?.userId)
+            }
+            // TS 24.282 annex G.4: one MDEA, of the alerts sent by MESSAGE and those of the communications.
+            if (h.service == org.openmcx.client.location.LocationService.MCDATA) mcdataMedia?.let { m ->
+                m.priority.alerts = h.groupStore
+                // TS 24.282 §6.2.7.4 3)b)ii): an alert cancelled together with a communication's emergency.
+                // TS 24.282 §24.2.2.1.1 NOTE 1: the ad hoc group of an ad hoc alert, for a communication that follows it.
+                mcdata?.adhocAlertGroup = { h.adhocAlertGroup() }
+                // TS 24.282 §16.2A.1.1, §16.2A.1.5: the ad hoc alert's group comes in a MESSAGE of its own, after the 2xx.
+                c.scope.launch { h.adhoc.collect { alertsChanged() } }
+                m.onAlertCancelled = { group, originator, by -> h.cancelledInCall(group, originator, by); alertsChanged() }
+            }
+            // TS 24.379 §10.1.1.2.1.6 3) b) ii) B): an alert cancelled together with a call's emergency state.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.onAlertCancelledInCall = { group, originator, by ->
+                h.cancelledInCall(group, originator, by)
+                alertsChanged()
+            }
+            // TS 24.379 §16.2.1.2 1): a regroup whose emergency state was notified (§12.1.1.3) is not removed either.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.regroups?.let { r ->
+                val calls = r.inEmergency
+                r.inEmergency = { uri -> calls(uri) || h.groupStates.value[uri]?.emergency == true }
+            }
+            // TS 24.379 annex G: the calls' requests, answers and indications move the same group states (MEG, MEGC,
+            // MIG, MIGC) as the MESSAGE notifications.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.groupStore = h.groupStore
+            // TS 24.379 §6.2.8.3.2 3) b), §6.2.9.1: the location an emergency private call's alert carries, as a group alert's.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.emergencyLocation = {
+                h.emergencyReport?.invoke() ?: h.position()?.encode(org.openmcx.client.location.LocationService.MCPTT)
+            }
+            // TS 24.379 §10.1.1.2.1.6, §6.2.8.1.13: a group call's indications set the group's emergency states too.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.onGroupPriority = { group, user, emergency, imminent ->
+                h.callIndication(group, user, emergency, imminent)
+                alertsChanged()
+            }
+            // TS 24.379 §6.2.8.1.3 third case: a group call's emergency cancellation may cancel the user's own alert too.
+            // Whether the alert is up (MEA, G.5) is read from the group store the two share.
+            if (h.service == org.openmcx.client.location.LocationService.MCPTT) mcptt?.let { s ->
+                s.onOwnAlertCancelled = { group -> h.ownAlertCancelledWithCall(group); alertsChanged() }
+            }
+            if (h.service == org.openmcx.client.location.LocationService.MCVIDEO) {
+                // TS 24.281 §11.2.1.5 and §6.2.8.1.27: MCVideo's group alert is the McvideoService's, and so is the
+                // user profile that authorises an ad hoc alert.
+                h.serviceGroupAlert = object : org.openmcx.client.alert.EmergencyAlerts.ServiceGroupAlert {
+                    override fun alerting(): Set<String> = mcvideo?.emergencyGroups().orEmpty()
+                    override suspend fun raise(group: String, location: org.openmcx.client.mcvideo.EmergencyLocation) {
+                        (mcvideo ?: throw IllegalStateException("MCVideo not started")).sendAlert(group, true, location)
+                        alertsChanged()
+                    }
+                }
+                h.authoriseAdhoc = { cancel -> mcvideo?.authoriseAdhocAlert(cancel) }
+                // TS 24.281 annex G: the calls, the group alerts and the ad hoc alert move one set of states.
+                mcvideo?.groupStore = h.groupStore
+                // TS 24.281 §6.2.8.1.1 2) b), §6.2.9.1: where the alert of an emergency call is.
+                mcvideo?.alertLocation = { h.position() }
+            }
             c.handlers.add(0, h)
         }
         c.start()
@@ -343,6 +497,7 @@ object Engine {
         client?.stop()
         deviceLocation?.stop(); deviceLocation = null; locations = emptyList()
         alertHandlers = emptyList(); alerts = null; notifications?.emergencyAlerts(emptyList())
+        McdataExtras.stop()
         client = null; mcptt = null; mcdata = null; fd = null; mcvideo = null; video = null; telecom = null; fileAudio = null
         _inVideoCall.value = false
         history?.close(); history = null
@@ -424,6 +579,16 @@ object Engine {
         }
     }
 
+    /** The pre-established sessions in one line for the Messages screen; null when none was asked for. */
+    fun preSessionLine(): String? {
+        val mcdataPre = mcdataMedia?.preSession?.status?.value?.takeIf { it.state != "released" || mcdataMedia?.preSession?.wanted == true }
+        val mcpttPre = mcptt?.preSession?.status?.value?.takeIf { it.state != "released" || mcptt?.preSession?.wanted == true }
+        val parts = listOfNotNull(mcpttPre?.let { "MCPTT pre-established session: ${it.state}" + (if (it.control == "in-use") " (in use)" else "") },
+            mcdataPre?.let { "MCData pre-established session: ${it.state}" +
+            (it.communication?.let { c -> " ($c)" } ?: "") })
+        return parts.joinToString(" · ").ifEmpty { null }
+    }
+
     /** The last position known without waiting: the debug override, else the phone's last fix. */
     fun lastPosition(): org.openmcx.client.mcvideo.EmergencyLocation? = positionOverride
         ?: deviceLocation?.lastFix?.let { org.openmcx.client.mcvideo.EmergencyLocation(it.latitude, it.longitude) }
@@ -466,7 +631,9 @@ object Engine {
         val service = alertService(only)
         if (!on) return alertDone(org.openmcx.client.app.alert.AlertCenter.summary(center.cancel(service), "cancel"))
         val location = appContext?.let { runCatching { currentLocation(it) }.getOrNull() } ?: lastPosition()
-            ?: return alertDone("Emergency alert not sent: this phone's location is not known yet")
+        // TS 24.281 §11.2.1.1 6): without a position, the report the MCVideo location configuration asks for may still be there.
+        if (location == null && locations.none { it.service == org.openmcx.client.location.LocationService.MCVIDEO && it.emergencyAlertReport() != null })
+            return alertDone("Emergency alert not sent: this phone's location is not known yet")
         return alertDone(org.openmcx.client.app.alert.AlertCenter.summary(center.raise(selectedGroup.value, service, location), "send"))
     }
 
@@ -487,7 +654,7 @@ object Engine {
     }
 
     /**
-     * The MCVideo ID for a user picked on the Call tab by MCPTT ID: the lab and the OpenMCX
+     * The MCVideo ID for a user picked on the Call tab by MCPTT ID: the lab and the OpenMCS
      * provisioning name them alike (`sip:bob.mcptt@…`, `sip:bob.mcvideo@…`).
      */
     fun mcvideoId(target: String): String = when {
@@ -498,7 +665,7 @@ object Engine {
 
     /** Empties the event log and the SIP trace (the Logs tab's Clear logs). */
     /** Clear the Message tab: short data and files (not the History tab). */
-    fun clearMessages() { mcdata?.clear(); fd?.clear() }
+    fun clearMessages() { mcdata?.clear(); fd?.clear(); mcdataMedia?.clear() }
 
     /** Clear the History tab. */
     fun clearHistory() { history?.clear() }

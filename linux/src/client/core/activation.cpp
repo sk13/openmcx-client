@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// MCX Admin activation of the client's configuration from a one-time activation URL (OpenMCX, not 3GPP).
+// MCX Admin activation of the client's configuration from a one-time activation URL (OpenMCS, not 3GPP).
 //
 // Specifications: TS 24.482 V19.1.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19).
 
@@ -112,7 +112,8 @@ HttpAddressMap address_map(const nlohmann::json &cfg) {
 }
 
 //------------------------------------------------------------------------------
-// TS 33.180 clause 6.1.1 (TS 33.310 clause 6.1.1): the configuration's CRL file ("tls.crl_file"); empty without one.
+// TS 33.180 clause 6.1.1 (TS 33.310 clause 6.1.1): the configuration's CRL file ("tls.crl_file") of HTTPS and SIP
+// TLS; empty without one.
 std::string crl_file(const nlohmann::json &cfg) {
   return cfg.value("tls", nlohmann::json::object()).value("crl_file", std::string());
 }

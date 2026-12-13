@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcvideo
@@ -74,8 +74,28 @@ class TransmissionTest {
         assertNull(TransmissionMessage(TxType.MEDIA_TRANSMISSION_NOTIFICATION, 9).automaticReception)
         for (bad in listOf(bytes(0), bytes(0, 2), bytes(1, 0), bytes(0, 0, 0))) {
             val packet = TransmissionMessage(TxType.MEDIA_TRANSMISSION_NOTIFICATION, 9, fields = listOf(TxField.RECEPTION_MODE to bad)).encode()
-            assertTrue(runCatching { TransmissionMessage.decode(packet) }.exceptionOrNull() is TransmissionCodecError)
+            // §9.1.4 step 3: the incorrect field is ignored, not the message.
+            assertNull(TransmissionMessage.decode(packet).field(TxField.RECEPTION_MODE))
         }
+    }
+
+    /** §9.1.4 steps 2 and 3: a syntactically incorrect field is ignored, unknown ones are kept aside, and the rest of the message used. */
+    @Test fun incorrectFieldsAreIgnored() {
+        val name = "MCV1".toByteArray() + byteArrayOf(0, 0)
+        val bad = listOf(TxField.PRIORITY to bytes(5), TxField.PRIORITY to bytes(5, 1), TxField.RECEPTION_PRIORITY to bytes(5, 1),
+            TxField.DURATION to bytes(1), TxField.REJECT_CAUSE to bytes(1), TxField.QUEUE_INFO to bytes(1, 0, 0), TxField.TRANSMITTING_USER_ID to bytes(),
+            TxField.PERMISSION_TO_REQUEST to bytes(0, 2), TxField.MESSAGE_SEQUENCE to bytes(1, 2, 3), TxField.SOURCE to bytes(0), TxField.MESSAGE_TYPE to bytes(0x10, 0),
+            TxField.MESSAGE_TYPE to bytes(1, 1), TxField.AUDIO_SSRC to bytes(1, 2, 3, 4), TxField.VIDEO_SSRC to bytes(1, 2, 3, 4, 0, 1),
+            TxField.RESULT to bytes(2, 0), TxField.RESULT to bytes(1, 1), TxField.RESULT to bytes(1), 16 to name.copyOf(4), 16 to "MCV3".toByteArray() + bytes(0, 0))
+        for (field in bad) {
+            val message = TransmissionMessage.decode(TransmissionMessage(TxType.GRANTED, 9, fields = listOf(field, 99 to bytes(1), TxField.USER_ID to "sip:bob@mcx.test".toByteArray())).encode())
+            assertNull("field ${field.first}", message.field(field.first))
+            assertEquals("sip:bob@mcx.test", message.userId)
+            assertEquals(1, message.field(99)!!.size)
+        }
+        for (good in listOf(TxField.PRIORITY to bytes(5, 0), TxField.REJECT_CAUSE to bytes(0, 7, 'x'.code), TxField.QUEUE_INFO to bytes(255, 0),
+            TxField.RESULT to bytes(1, 0), TxField.MESSAGE_TYPE to bytes(15, 0), 16 to name))
+            assertArrayEquals(good.second, TransmissionMessage.decode(TransmissionMessage(TxType.GRANTED, 9, fields = listOf(good)).encode()).field(good.first))
     }
 
     @Test fun remoteTransmissionRequestAndResult() {
@@ -95,8 +115,7 @@ class TransmissionTest {
         val void1 = TransmissionMessage(TxType.GRANTED, 1).encode().also { it[0] = (0x80 or 9).toByte() }
         val ackAck = TransmissionMessage(TxType.ACK, 1).encode().also { it[0] = (0x80 or 0x14).toByte() }
         val floor = TransmissionMessage.request(1).encode().also { "MCPT".toByteArray().copyInto(it, 8) }
-        val badSsrc = TransmissionMessage(TxType.GRANTED, 1, fields = listOf(TxField.VIDEO_SSRC to bytes(1, 2, 3, 4, 0, 1))).encode()
-        for (bad in listOf(void0, void1, ackAck, floor, badSsrc, bytes(0x80, 204, 0, 9)))
+        for (bad in listOf(void0, void1, ackAck, floor, bytes(0x80, 204, 0, 9)))
             assertTrue(runCatching { TransmissionMessage.decode(bad) }.exceptionOrNull() is TransmissionCodecError)
     }
 }
@@ -213,6 +232,58 @@ class McvideoSdpTest {
         assertFalse(McvideoSdp.offer(local).contains("mc_implicit_request"))
     }
 
+    /** RFC 3264 §8 (RFC 4566 §5.2): one o= session ID for the call, the version one higher in each later offer or answer. */
+    @Test fun originKeepsTheSessionAndIncrementsTheVersion() {
+        fun origin(sdp: String) = sdp.lineSequence().first { it.startsWith("o=") }.split(' ')
+        val call = org.openmcx.client.mcptt.McpttSdp.Origin()
+        val first = origin(McvideoSdp.offer(local, call))
+        val reinvite = origin(McvideoSdp.offer(local, call))
+        val remote = McvideoSdp.remote(McvideoSdp.offer(local))
+        val answer = origin(McvideoSdp.answer(remote, local, call))
+        assertEquals(first[1], reinvite[1]); assertEquals(first[1], answer[1])
+        assertEquals(listOf("1", "2", "3"), listOf(first[2], reinvite[2], answer[2]))
+        // A terminating call: the 200 (OK)'s answer, then the answers to the server's re-INVITEs.
+        val terminating = org.openmcx.client.mcptt.McpttSdp.Origin()
+        val answers = (1..3).map { origin(McvideoSdp.answer(remote, local, terminating)) }
+        assertEquals(1, answers.map { it[1] }.toSet().size)
+        assertEquals(listOf("1", "2", "3"), answers.map { it[2] })
+    }
+
+    /** TS 24.581 §14.3.1: an answer has no fmtp parameter the offer lacked: "mc_implicit_request" only when offered. */
+    @Test fun answerCarriesTheImplicitRequestOnlyWhenOffered() {
+        val pulled = local.copy(implicitRequest = true)
+        val notOffered = McvideoSdp.remote(McvideoSdp.offer(local))
+        assertFalse(McvideoSdp.answer(notOffered, pulled).contains("mc_implicit_request"))
+        val offered = McvideoSdp.remote(McvideoSdp.offer(local.copy(implicitRequest = true)))
+        assertTrue(McvideoSdp.answer(offered, pulled).contains("a=fmtp:MCVideo mc_transmission_ssrc=111;mc_implicit_request\r\n"))
+        assertFalse(McvideoSdp.answer(offered, local).contains("mc_implicit_request"))
+    }
+
+    /**
+     * TS 24.281 §15.2.1.1 step 13 with §6.4: a remotely initiated ambient viewing offer requests the grant for the
+     * viewed-to user: "mc_implicit_request", but no "mc_granted" and no own pending request.
+     */
+    @Test fun remoteInitAmbientOfferRequestsTheGrantForThePeer() {
+        val viewing = local.copy(implicitRequest = true, implicitForPeer = true, granted = true, direction = "recvonly")
+        val offer = McvideoSdp.offer(viewing)
+        assertTrue(offer.contains("a=fmtp:MCVideo mc_transmission_ssrc=111;mc_implicit_request\r\n"))
+        assertFalse(offer.contains("mc_granted"))
+        assertFalse(viewing.ownImplicitRequest)
+        val localInit = local.copy(implicitRequest = true, granted = true)
+        assertTrue(localInit.ownImplicitRequest)
+        assertTrue(McvideoSdp.offer(localInit).contains(";mc_implicit_request;mc_granted\r\n"))
+    }
+
+    /** RFC 3264 §6.1: the called user of a video push only receives: a sendrecv offer is answered recvonly. */
+    @Test fun pushIsAnsweredReceiveOnly() {
+        assertEquals("recvonly", McvideoSdp.answerDirection("sendrecv", receiveOnly = true))
+        assertEquals("recvonly", McvideoSdp.answerDirection("sendonly", receiveOnly = true))
+        assertEquals("inactive", McvideoSdp.answerDirection("recvonly", receiveOnly = true))
+        val answer = McvideoSdp.answer(McvideoSdp.remote(McvideoSdp.offer(local)), local.copy(direction = McvideoSdp.answerDirection("sendrecv", true)))
+        assertEquals("recvonly", McvideoSdp.remote(answer).direction)
+        assertFalse(answer.contains("a=sendrecv"))
+    }
+
     @Test fun pullAndPushUrls() {
         val xml = McvideoInfo(sessionType = "one-from-server video pull", videoPullUrl = "https://mcvideo-server/recordings/1").encode()
         assertTrue(xml.contains("<video-pull-url type=\"Normal\"><mcvideoURI>https://mcvideo-server/recordings/1</mcvideoURI>"))
@@ -231,6 +302,10 @@ class McvideoSdpTest {
         assertEquals("recvonly", McvideoSdp.answerDirection("sendonly"))
         assertEquals("sendonly", McvideoSdp.answerDirection("recvonly"))
         assertEquals("sendrecv", McvideoSdp.answerDirection("sendrecv"))
+        // TS 24.281 §15.2.1.2 step 7: the viewed-to user only sends, the viewing user only receives (RFC 3264 §6.1).
+        assertEquals("sendonly", McvideoSdp.answerDirection("sendrecv", sendOnly = true))
+        assertEquals("sendonly", McvideoSdp.answerDirection("recvonly", sendOnly = true))
+        assertEquals("inactive", McvideoSdp.answerDirection("sendonly", sendOnly = true))
     }
 
     @Test fun ambientViewingInfo() {

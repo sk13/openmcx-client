@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Small rules of the MC client without client state, kept apart from the Client class so that
@@ -7,15 +7,18 @@
 // Warning header field, when a refused refresh token is dropped, the scope of the authentication request, the percent-decoding of an XCAP selector, the
 // escaped text of a control command, the groups of an MCPTT user profile, and the retry delay of a refused initial service authorisation, the
 // implicit floor request word of a call command, the SDP answer parameters kept, the GMK of a call's group, the end of an MCData PCK context and
-// the floor control streams of a call that go on under a new CSK, and the reg event timing and contact rules.
+// the floor control streams of a call that go on under a new CSK, the reg event timing and contact rules, the
+// MCData-Info and SDP parts of a pre-established session (TS 24.282 clause 18.3), and the SelectionCriteria of a
+// message store search and the query of a folder's content (TS 24.282 clauses 21.2.2.1 and 21.2.18.1).
 //
 // Specifications: TS 24.282 V19.7.0 (Rel-19), TS 24.379 V19.7.0 (Rel-19), TS 24.380 V19.2.0 (Rel-19),
 // TS 33.180 V19.4.0 (Rel-19), TS 24.484 V19.6.0 (Rel-19), TS 24.229 V19.7.0 (Rel-19), RFC 3261, RFC 3680, RFC 3903,
-// RFC 3986, RFC 6749.
+// RFC 3986, RFC 6749, RFC 8445, RFC 8839, RFC 6544, OMA-TS-REST_NetAPI_NMS-V1_0-20190528-C.
 
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -105,6 +108,36 @@ constexpr std::int64_t token_renewal_delay_s(std::int64_t left, std::int64_t lea
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.4 and annex E.6.10 with TS 24.379 and TS 24.281 clause 7.2.2 step 3: how long before its
+// Expiry time a CSK the server has not renewed is replaced by the client (csk_renewal_margin_s, at most a quarter of
+// the key period; OpenMCS's choice, no specification gives a value): shorter than the server's lead
+// (security.csk_renewal_lead_s, at most half the key period), so that the server's key download comes first. And how
+// long the client waits before it tries again when the new CSK could not be made (the KMS unreachable, for example).
+inline constexpr std::int64_t csk_renewal_margin_s = 30;
+inline constexpr std::int64_t csk_renewal_retry_s = 30;
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK that a renewed service authorisation
+// replaces is never used to send again, but still opens what is received: until the server answers (until_unix 0),
+// and when it answers 200 (OK) for csk_replaced_grace_s more, as what the server protected under it before it held
+// the new CSK can arrive after that answer, on the media plane (MSRP) for example, which is not ordered with the SIP
+// response. OpenMCS's choice: no specification gives a grace period (TS 33.180 clause 9.2.1.4 says to discard the
+// previous CSKs, of a key download).
+inline constexpr std::int64_t csk_replaced_grace_s = 30;
+constexpr bool replaced_csk_accepted(std::int64_t until_unix, std::int64_t now_unix) {
+  return until_unix == 0 || now_unix <= until_unix;
+}
+
+//------------------------------------------------------------------------------
+// Whether a CSK with the Expiry time expiry_unix (0: "the key shall not expire", annex E.6.10) is due for the client's
+// renewal at now_unix: within csk_renewal_margin_s, at most a quarter of key_period_s, of it, or past it.
+constexpr bool csk_renewal_due(std::uint64_t expiry_unix, std::int64_t now_unix, std::uint64_t key_period_s) {
+  if (expiry_unix == 0) return false;
+  const auto margin = std::min<std::int64_t>(csk_renewal_margin_s, static_cast<std::int64_t>(key_period_s / 4));
+  return now_unix + margin >= static_cast<std::int64_t>(expiry_unix);
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 table B.4.2.2-1 and clause B.4.2.2: the scope of the authentication request: openid, and for MCPTT and
 // each further configured service (MCData, MCVideo) its service, configuration management and group management
 // scopes, with the key management scope where the client is provisioned with keys (security configured).
@@ -145,7 +178,7 @@ inline std::string percent_decode(std::string_view text) {
 }
 
 //------------------------------------------------------------------------------
-// The text of a control command with the "escaped" option (OpenMCX, not 3GPP): a command is one line, so a line break
+// The text of a control command with the "escaped" option (OpenMCS, not 3GPP): a command is one line, so a line break
 // travels as "\n" and a backslash as "\\"; "\t" is a tab, and any other backslash is kept as it is.
 inline std::string control_unescape(std::string_view text) {
   std::string out;
@@ -398,6 +431,20 @@ struct RtpReceiveWindow {
     return behind < size && !((kept >> behind) & 1U);
   }
 
+  // A copy: within the window behind the highest kept (or the highest itself), and kept already.
+  [[nodiscard]] bool copy(std::uint32_t packet_ssrc, std::uint16_t sequence) const {
+    if (ssrc != packet_ssrc || rtp_sequence_newer(sequence, highest)) return false;
+    const auto behind = static_cast<std::uint16_t>(highest - sequence);
+    return behind < size && ((kept >> behind) & 1U);
+  }
+
+  // A late one: within the window behind the highest kept, and not kept (a newer one was kept before it came).
+  [[nodiscard]] bool late(std::uint32_t packet_ssrc, std::uint16_t sequence) const {
+    if (ssrc != packet_ssrc || rtp_sequence_newer(sequence, highest)) return false;
+    const auto behind = static_cast<std::uint16_t>(highest - sequence);
+    return behind < size && !((kept >> behind) & 1U);
+  }
+
   // How far a fresh sequence number is ahead of the highest kept (1: the next one), 0 when it is not ahead.
   [[nodiscard]] std::uint16_t ahead(std::uint32_t packet_ssrc, std::uint16_t sequence) const {
     if (ssrc != packet_ssrc || !rtp_sequence_newer(sequence, highest)) return 0;
@@ -417,6 +464,41 @@ struct RtpReceiveWindow {
     }
   }
 };
+
+//------------------------------------------------------------------------------
+// Loss concealment of received speech (OpenMCS, media.reorder_ms; RFC 3550 section 6.4.1 counts a packet lost by the
+// gap in the sequence numbers): how many 20 ms frames were lost between the last packet decoded of an SSRC and the
+// next one, to be replaced by silence so that the speech keeps its timing. Nothing when the packets follow each
+// other, when the gap is longer than [limit] frames, or when the RTP timestamps (RFC 3550 section 5.1: the sampling
+// instant, 320 units of the 16 kHz clock for each 20 ms frame, RFC 4867 section 4.1) do not advance by one frame for
+// each sequence number: then the missing packets were not each one frame of this speech. The time of arrival does
+// not count: a network or a sender that stalls delivers the packets after a gap late and at once, and the frames
+// lost before them are lost all the same.
+inline unsigned rtp_frames_to_conceal(std::uint16_t previous, std::uint16_t sequence, std::uint32_t previous_timestamp,
+                                      std::uint32_t timestamp, unsigned limit = 50) {
+  constexpr std::uint32_t frame_units = 320;
+  if (!rtp_sequence_newer(sequence, previous)) return 0;
+  const auto step = static_cast<std::uint16_t>(sequence - previous);
+  if (step < 2 || step - 1U > limit) return 0;
+  if (static_cast<std::uint32_t>(timestamp - previous_timestamp) != step * frame_units) return 0;
+  return step - 1U;
+}
+
+//------------------------------------------------------------------------------
+// RFC 6263 section 4.6: an RTP keepalive, the fixed header (RFC 3550 section 5.1) with a payload type that the
+// session did not negotiate (127, or 126 when the session uses 127) and no payload.
+inline std::array<std::uint8_t, 12> rtp_keepalive(std::uint8_t negotiated_payload_type, std::uint32_t ssrc) {
+  const std::uint8_t payload_type = (negotiated_payload_type & 0x7f) == 127 ? 126 : 127;
+  return {0x80, payload_type, 0, 0, 0, 0, 0, 0, static_cast<std::uint8_t>(ssrc >> 24),
+          static_cast<std::uint8_t>(ssrc >> 16), static_cast<std::uint8_t>(ssrc >> 8), static_cast<std::uint8_t>(ssrc)};
+}
+
+//------------------------------------------------------------------------------
+// RFC 6263 section 4.3 with RFC 3550 section 6.4.2: an RTCP keepalive, a receiver report without report blocks.
+inline std::array<std::uint8_t, 8> rtcp_keepalive(std::uint32_t ssrc) {
+  return {0x80, 201, 0, 1, static_cast<std::uint8_t>(ssrc >> 24), static_cast<std::uint8_t>(ssrc >> 16),
+          static_cast<std::uint8_t>(ssrc >> 8), static_cast<std::uint8_t>(ssrc)};
+}
 
 //------------------------------------------------------------------------------
 // The delay before the client publishes its initial service authorisation again, or nothing when it does not.
@@ -564,6 +646,22 @@ inline ImplicitWord implicit_word(std::string_view cmd) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clauses 10.1.1.2.1.1 14) f), 10.1.2.2.1.1 13) f), 10.1.2.2.2.1 3) c) ii) E), 11.1.1.2.1.1 14) c) ii) C),
+// 11.1.1.2.2.1 8) c) ii) H), 12.1.1.1 4) e), 12.1A.1.1 4) e), 16.2.1.1 6) c), 16.3.1.1, 17.2.2.1.1 10) d) ii) and
+// 17.2.2.2.1 12) c) ii): "if the MCPTT user has requested an
+// application priority", the <user-requested-priority> (annex F.1.2: xs:nonNegativeInteger) "set to the user provided
+// value". The value of the "app-priority" command: decimal digits (at most nine, as the protocol library reads them),
+// or "none" for no request. Throws on anything else.
+inline std::optional<unsigned> application_priority(std::string_view word) {
+  if (word == "none") return std::nullopt;
+  if (word.empty() || word.size() > 9 || word.find_first_not_of("0123456789") != std::string_view::npos)
+    throw std::invalid_argument("application priority: a non-negative integer of at most nine digits, or none");
+  unsigned value = 0;
+  for (const char digit : word) value = value * 10 + static_cast<unsigned>(digit - '0');
+  return value;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.380 clause 14.4: an fmtp parameter of the SDP answer the offer did not have is discarded ("the offerer
 // shall discard those attribute parameters"); one it had is kept as the answer says.
 constexpr bool answer_parameter_kept(bool in_answer, bool offered) { return in_answer && offered; }
@@ -576,6 +674,76 @@ constexpr bool answer_parameter_kept(bool in_answer, bool offered) { return in_a
 template <class Lookup> std::string key_group(const std::string &group, Lookup preconfigured_of) {
   const std::string preconfigured = preconfigured_of(group);
   return preconfigured.empty() ? group : preconfigured;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clauses 22.2.2.1.1 (2xx step 3) and 22.2.2.1.2 step 8 (TS 24.379 clauses 17.2.2.1.1 and 17.2.2.1.2 step
+// 7) with TS 33.180 clause 5.7: "if the <preconfigured-group-id> element received [...], shall use the security
+// related information from the group configuration associated with the received preconfigured group identity". The
+// group whose GMK keys the protected media of an ad hoc group call: the received <preconfigured-group-id>, else (a
+// re-INVITE without it) the one the call was keyed with; empty when there is none or it is no SIP URI: the call cannot
+// be keyed (invitee: 488; originator: the call ends).
+inline std::string adhoc_key_group(std::string_view received, std::string_view kept) {
+  std::string_view group = received.empty() ? kept : received;
+  while (!group.empty() && std::isspace(static_cast<unsigned char>(group.front()))) group.remove_prefix(1);
+  while (!group.empty() && std::isspace(static_cast<unsigned char>(group.back()))) group.remove_suffix(1);
+  if (!group.starts_with("sip:") && !group.starts_with("sips:")) return {};
+  return std::string(group);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 24.1 and 24.2.2.1.1 with TS 33.180 clause 8.4: the preconfigured group whose GMK this client
+// protects the payload of an ad hoc group data communication it sends with. known: the preconfigured group of the ad
+// hoc group the communication names, as an ad hoc group determination (clause 24.2.7.2), a 2xx or a communication
+// received on that group gave it (empty: none, or a new ad hoc group); configured: mcdata.adhoc_security_groups. A
+// standalone SDS and a file over the media plane are protected before their INVITE (the SDP offer carries the size of
+// what is sent), so the client expects the first configured group for a new ad hoc group and checks the 2xx against
+// it (mcdata_adhoc_key_agreed). Empty: the communication is not end-to-end protected.
+inline std::string mcdata_adhoc_key_group(std::string_view known, const std::vector<std::string> &configured) {
+  if (auto group = adhoc_key_group(known, {}); !group.empty()) return group;
+  for (const auto &group : configured)
+    if (auto valid = adhoc_key_group(group, {}); !valid.empty()) return valid;
+  return {};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.2.2.1.1, on the 2xx, step 3 ("if the <preconfigured-group-id> element received [...], shall use
+// the security related information from the group configuration associated with the received preconfigured group
+// identity"): whether the payload this client prepared agrees with the 2xx: protected under the GMK of the
+// <preconfigured-group-id> it names, or in the clear when it names none. Otherwise the communication ends: what was
+// prepared is not sent (a payload in the clear to a protected ad hoc group, or one its recipients were given no key
+// for).
+inline bool mcdata_adhoc_key_agreed(std::string_view expected, std::string_view answered) {
+  return adhoc_key_group(expected, {}) == adhoc_key_group(answered, {});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 9.2.2.2.1 3A) a) iv) A) with clause 24.2.7.2: an ad hoc group standalone SDS of a client that
+// protects its payloads and is configured with preconfigured groups for ad hoc groups, to users or criteria (no ad hoc
+// group yet): the ad hoc group determination comes first, which gives the ad hoc group identity and the preconfigured
+// group to protect the payload with. An SDS to an ad hoc group identity is sent at once.
+inline bool mcdata_adhoc_determines_first(bool protects, bool configured, std::string_view target) {
+  return protects && configured && !target.starts_with("group=");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.6.3.2 with TS 33.180 clause 8.4: the group whose GMK opens a protected payload received on a
+// group: the <preconfigured-group-id> the request names for an ad hoc group (clause 24.2.2.1.2 step 6), else the group.
+inline std::string mcdata_payload_key_group(std::string_view calling_group, std::string_view preconfigured) {
+  const auto named = adhoc_key_group(preconfigured, {});
+  return named.empty() ? std::string(calling_group) : named;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 22.1 (as TS 24.379 clause 17.1) and TS 24.481 clause 6.3.13.2.1: the preconfigured groups whose GMK
+// the MCVideo service subscribes to from the start for its ad hoc group calls: mcvideo.adhoc_security_groups when
+// configured (even empty), else mcptt.adhoc_security_groups (one preconfigured group, with its MCPTT and MCVideo
+// configurations, serving both services), else none.
+inline std::vector<std::string> mcvideo_adhoc_security_groups(const std::optional<std::vector<std::string>> &mcvideo,
+                                                              const std::optional<std::vector<std::string>> &mcptt) {
+  if (mcvideo) return *mcvideo;
+  if (mcptt) return *mcptt;
+  return {};
 }
 
 //------------------------------------------------------------------------------
@@ -708,6 +876,31 @@ inline bool own_reg_contact(std::string_view contact_uri, std::string_view conta
 }
 
 //------------------------------------------------------------------------------
+// RFC 3680 section 5.1: a reginfo <contact> of this client's own binding (own_reg_contact) that describes an earlier
+// registration of it: its cseq, "the last CSeq value used to register this contact", is below the CSeq of the REGISTER
+// whose 200 (OK) this client last received, with the same Call-ID (CSeq numbers compare only within one Call-ID, RFC
+// 3261 section 8.1.1.5). A registrar whose reg event state lags the REGISTER it has just accepted (the binding a
+// log-off removed, still "terminated" in the first NOTIFY of the subscription after the log-on's REGISTER under the
+// same Call-ID, RFC 3261 section 10.2) says nothing of the current registration (TS 24.229 clause 5.1.1.7 acts on the
+// state of the binding the UE registered); a network deregistration of the current one carries its CSeq or a later.
+inline bool stale_reg_contact(std::string_view contact_callid, std::optional<std::uint64_t> contact_cseq,
+                              std::string_view registration_call_id, std::uint64_t registration_cseq) {
+  return contact_cseq && registration_cseq && !contact_callid.empty() && contact_callid == registration_call_id &&
+         *contact_cseq < registration_cseq;
+}
+
+//------------------------------------------------------------------------------
+// RFC 3261 section 20.16: the sequence number of a CSeq header field value ("4711 INVITE"); 0 when it has none.
+inline std::uint64_t cseq_number(std::string_view value) {
+  while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+  std::uint64_t number = 0;
+  std::size_t digits = 0;
+  for (; digits < value.size() && digits < 10 && value[digits] >= '0' && value[digits] <= '9'; ++digits)
+    number = number * 10 + static_cast<std::uint64_t>(value[digits] - '0');
+  return digits && (digits == value.size() || value[digits] == ' ' || value[digits] == '\t') ? number : 0;
+}
+
+//------------------------------------------------------------------------------
 // RFC 6665 sections 4.1.3 and 8.2.1: what a received NOTIFY is to the reg event subscription (TS 24.229 clause
 // 5.1.1.3): not of the reg event package (the Event header field's event type, without parameters, is not "reg");
 // of this client's current subscription (its dialog, non-empty); or of a subscription the client does not know (a
@@ -758,6 +951,20 @@ inline std::optional<std::uint8_t> request_priority(unsigned requested, std::opt
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 table 15.2.24-2 and table 15.2.24-3: an Extended application ID given as text is sent with content type
+// URI when it is one (RFC 3986 section 3.1: a scheme, ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ), then ":"), else
+// with content type TEXT.
+inline bool extended_application_is_uri(std::string_view id) {
+  const auto colon = id.find(':');
+  if (colon == std::string_view::npos || colon == 0 || !std::isalpha(static_cast<unsigned char>(id[0]))) return false;
+  for (std::size_t index = 1; index < colon; ++index) {
+    const auto c = static_cast<unsigned char>(id[index]);
+    if (!std::isalnum(c) && c != '+' && c != '-' && c != '.') return false;
+  }
+  return true;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 15.2.13: binary Payload data given as hexadecimal text ("0a1b..."), and the reverse.
 inline std::string hex_bytes(std::string_view text) {
   if (text.size() % 2) throw std::invalid_argument("hex data has an odd number of digits");
@@ -794,6 +1001,575 @@ inline std::string location_payload(std::string_view text) {
   const auto m = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::floor(lon / 360.0 * 16777216.0))) & 0xFFFFFFu;
   return std::string{static_cast<char>(n >> 16), static_cast<char>((n >> 8) & 0xFF), static_cast<char>(n & 0xFF),
                      static_cast<char>(m >> 16), static_cast<char>((m >> 8) & 0xFF), static_cast<char>(m & 0xFF)};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 annex D.1: an element added to the <anyExt> of the <mcdata-Params> of an application/vnd.3gpp.mcdata-info+xml
+// body (e.g. <pre-established-session-ind>, TS 24.282 clause 18.3.2.1 step 9): into the existing <anyExt>, or in a new
+// one closing <mcdata-Params>. Throws when the body has no <mcdata-Params>.
+inline std::string mcdata_info_with_any_ext(std::string xml, std::string_view element) {
+  const auto params_end = xml.find("</mcdata-Params>");
+  if (params_end == std::string::npos) throw std::invalid_argument("MCData-Info without <mcdata-Params>");
+  const auto ext_end = xml.rfind("</anyExt>", params_end);
+  const auto ext_open = xml.rfind("<anyExt>", params_end);
+  if (ext_end != std::string::npos && ext_open != std::string::npos && ext_open < ext_end)
+    xml.insert(ext_end, element);
+  else
+    xml.insert(params_end, "<anyExt>" + std::string(element) + "</anyExt>");
+  return xml;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 9.2.5.2.1.1, 9.2.5.3.1.1, 9.2.5.4.1.1 and 9.2.5.4.1.2: the <mcdata-communication-state> of the
+// participating function's re-INVITE within a pre-established session ("establish-request", "establish-success",
+// "establish-fail", "terminate-request", "terminated"), white space trimmed; empty when there is none. TS 37.579-7
+// writes the state "terminate request" (tables 6.1.14.3.3-11 and others): read as "terminate-request".
+inline std::string mcdata_communication_state(std::string_view info_xml) {
+  auto value = std::string(xml_element_content(info_xml, "mcdata-communication-state"));
+  const auto first = value.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) return {};
+  value = value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+  if (value == "terminate request") value = "terminate-request";
+  return value;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 13.2.4.5.2.2 3)a): the <mcdata-controller-psi> of an FD HTTP TERMINATION message. An EXTENSION
+// REQUEST FOR COMM OVER HTTP "shall set" it to the controlling function's PSI, stored from the server's intent to
+// release (clause 13.2.4.5.2.1 2)a)iii)). With none stored (the user asks before, or without, the intent, or the intent
+// had no <mcdata-controller-psi>) the element is still mandatory: the only MCData server PSI the client knows is the one
+// the MESSAGE goes to (clause 13.2.4.5.2.2 4)). Any other termination type carries none (empty).
+inline std::string extension_controller_psi(bool extension_request, std::string_view stored,
+                                            std::string_view mcdata_psi) {
+  if (!extension_request) return {};
+  return std::string(stored.empty() ? mcdata_psi : stored);
+}
+
+//------------------------------------------------------------------------------
+// The MCData priority states of TS 24.282 annex G.4 as numbers (the n of "MDEG n: ..."); mdpea the MCData private
+// emergency alert state of annex G.4.12.
+struct McdataPriorityStates {
+  int mdeg = 1, mdegc = 1, mdea = 1, mdig = 1, mdigc = 1, mdepc = 1, mdepp = 1, mdpea = 1;
+};
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.2.8.1.16: the participating function's re-INVITE within the pre-established session targeted by
+// the REFER of an emergency or imminent peril group communication, with the <emergency-ind>, <imminentperil-ind> and
+// <alert-ind> it carries (empty: absent):
+//   1) MDEGC 2: a) no <emergency-ind>, or "true", and no <imminentperil-ind>: i) MDEG 2, ii) MDEGC 3; b) MDEA 2:
+//      <alert-ind> "true" or absent: MDEA 3, "false": MDEA 1;
+//   2) MDIGC 2: a) <imminentperil-ind> "true" or absent: i) MDIGC 3, ii) MDIG 2; b) "false" with <emergency-ind" "true":
+//      MDEG 2. The clause leaves MDIGC and MDIG as they were in b); the request was denied (the NOTE), so they go back
+//      to "MDIGC 1" and (from "MDIG 4: confirm-pending") "MDIG 1", as clause 6.2.8.1.13 3) has for the same correction
+//      by SIP INFO.
+inline McdataPriorityStates pre_group_priority_granted(McdataPriorityStates s, std::optional<bool> emergency,
+                                                       std::optional<bool> imminent, std::optional<bool> alert) {
+  if (s.mdegc == 2) {
+    if (emergency != false && !imminent.has_value()) {
+      s.mdeg = 2;
+      s.mdegc = 3;
+    }
+    if (s.mdea == 2) s.mdea = alert == false ? 1 : 3;
+  }
+  if (s.mdigc == 2) {
+    if (imminent != false) {
+      s.mdigc = 3;
+      s.mdig = 2;
+    } else if (emergency == true) {
+      s.mdeg = 2;
+      s.mdigc = 1;
+      if (s.mdig == 4) s.mdig = 1;
+    }
+  }
+  return s;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 9.2.5.2.1.1, re-INVITE 3)a): the grant of an emergency one-to-one communication over the
+// pre-established session, with the <alert-ind> of the re-INVITE (empty: absent): MDEPC 2 or 3: i) MDEPP 2, ii) MDEPC
+// 3, iii) MDPEA 2 (the REFER carried an emergency alert, clause 6.2.8.3.2 3)): A) <alert-ind> "true" or absent: MDPEA
+// 3, B) "false": MDPEA 1.
+inline McdataPriorityStates pre_private_priority_granted(McdataPriorityStates s,
+                                                         std::optional<bool> alert = std::nullopt) {
+  if (s.mdepc == 2 || s.mdepc == 3) {
+    s.mdepp = 2;
+    s.mdepc = 3;
+    if (s.mdpea == 2) s.mdpea = alert == false ? 1 : 3;
+  }
+  return s;
+}
+
+//------------------------------------------------------------------------------
+// The priority states on the release of a communication:
+//   TS 24.282 clause 6.2.8.1.17 (group): 1) MDEGC 2: a) MDEGC 1, b) the "confirm-pending" emergency group state back
+//     to "MDEG 1" (the clause writes "MDEG 3: confirm-pending"; MDEG 3 is "cancel-pending", annex G.4.4: read as MDEG
+//     4), c) MDEA 2 -> MDEA 1; 2) MDIGC 2: a) MDIG 4 -> MDIG 1, b) MDIGC 1.
+//   TS 24.282 clause 6.2.8.1.18 (one-to-one): 1) MDEPC 2: a) MDEPC 1, b) MDEPP 3 -> MDEPP 1, c) MDPEA 2 -> MDPEA 1.
+// Beyond the clauses, a granted communication's states (MDEGC 3, MDIGC 3, MDEPC 3) return to "capable" (the next
+// communication is a new request) and MDEPP, the state "of the private communication" (annex G.4.10), to 1; the
+// in-progress states of the group (MDEG 2, MDIG 2) last until cancelled.
+inline McdataPriorityStates priority_released(McdataPriorityStates s) {
+  if (s.mdegc == 2) {
+    if (s.mdeg == 4) s.mdeg = 1;
+    if (s.mdea == 2) s.mdea = 1;
+  }
+  if (s.mdigc == 2 && s.mdig == 4) s.mdig = 1;
+  if (s.mdepc == 2) {
+    if (s.mdepp == 3) s.mdepp = 1;
+    if (s.mdpea == 2) s.mdpea = 1;
+  }
+  s.mdegc = s.mdigc = s.mdepc = s.mdepp = 1;
+  if (s.mdeg == 4) s.mdeg = 1;
+  if (s.mdig == 4) s.mdig = 1;
+  return s;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 18.3.2.1 step 1 and 18.3.1.1 with RFC 8839 sections 5.1 and 5.4 and RFC 6544 section 4.5: the ICE
+// attributes of the "m=message" section of the pre-established session's SDP offer: the client's credentials and its
+// one host candidate, the passive TCP candidate of its MSRP listener (the MCData UE gathers candidates only on the
+// interface it obtains MCData service on, the clause's NOTE). Each line ends with CRLF.
+inline std::string msrp_ice_attributes(std::string_view ufrag, std::string_view password, std::string_view address,
+                                       std::uint16_t port) {
+  // RFC 8445 section 5.1.2.1: priority = 2^24 * type preference (126, host) + 2^8 * local preference + (256 -
+  // component ID); RFC 6544 section 4.2: the local preference of a passive TCP host candidate, 2^13 * direction
+  // preference (4 for passive among host candidates) + other preference (8191).
+  constexpr std::uint32_t priority = (126u << 24) | (((4u << 13) | 8191u) << 8) | (256u - 1u);
+  std::string out = "a=ice-ufrag:" + std::string(ufrag) + "\r\na=ice-pwd:" + std::string(password) + "\r\n";
+  out += "a=candidate:1 1 TCP " + std::to_string(priority) + " " + std::string(address) + " " + std::to_string(port) +
+         " typ host tcptype passive\r\n";
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 annex G.5: whether this client's own MCPTT emergency alert stays initiated ("MEA 3") after the server's
+// "SIP MESSAGE request for emergency notification" (clause 12.1.1.3) or an INFO of clause 6.2.8.1.13, whose alert
+// originator is origin (<originated-by>, else <mcptt-calling-user-id>). The MEA state is internal to the client and
+// entered by its own requests only (clauses 12.1.1.1, 6.2.8.1.1 3)): a notice of an alert in progress (<alert-ind>
+// "true", 12.1.1.3 1)) is only shown, even when its originator is this user's MCPTT ID (an alert of another client of
+// the same user, or one the server kept from before a restart, clauses 9.2.2.3.3 14) and 12.1.3.4); it never sets the
+// alert state nor, with it, the MCPTT emergency state (annex G.1: set by the user's own alert or emergency call). A
+// cancellation naming this user (12.1.1.3 2) b): <alert-ind> "false", <originated-by> this MCPTT ID; or the receipt of
+// its own cancel) sets "MEA 1: no-alert".
+inline bool own_alert_after_notice(bool own_alert, std::optional<bool> alert, std::optional<bool> emergency,
+                                   std::string_view origin, std::string_view me) {
+  if (alert == false && emergency != true && !origin.empty() && origin == me) return false;
+  return own_alert;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 12.1.1.3 2) and annex G.1 / G.5: what a "SIP MESSAGE request for emergency notification" (or an
+// INFO of clause 6.2.8.1.13) does to this client's own emergency alert and to its MCPTT emergency state.
+//   own_alert          the alert stays "MEA 3: emergency-alert-initiated" (own_alert_after_notice), or goes to
+//                      "MEA 1: no-alert";
+//   clear_emergency    the MCPTT emergency state is cleared (annex G.1, state-clearing events "MCPTT emergency alert
+//                      cancelled (by initiator)" / "(by authorised-user)");
+//   cancelled_by_other the user's own outstanding alert was cancelled by another, authorised, user (12.1.1.3 2) and
+//                      its NOTE 2: "the MCPTT emergency alert of the recipient, as determined by the contents of the
+//                      <originated-by> element"), which the user is to be shown (12.1.1.3 2) a)).
+// A cancellation (<alert-ind> "false") whose <originated-by> is this user's MCPTT ID sets "MEA 1: no-alert"
+// (12.1.1.3 2) b)), whatever <emergency-ind> says (its "false" only adds the group's MEG 1 / MEGC 1, 2) c)). When it is
+// not the receipt of this client's own cancel (<alert-ind-rcvd>, clause 12.1.1.2, which clears the state itself, 1) b))
+// and this client's alert was outstanding, the alert was cancelled by an authorised user: annex G.1 clears the MCPTT
+// emergency state. Another user's alert (<originated-by> another MCPTT ID) leaves this user's alert and state alone;
+// without <originated-by> the rule of own_alert_after_notice applies and the MCPTT emergency state is cleared only by
+// the receipt of this client's own cancel (12.1.1.2 1) b)).
+struct AlertNoticeEffect {
+  bool own_alert = false;
+  bool clear_emergency = false;
+  bool cancelled_by_other = false;
+};
+inline AlertNoticeEffect alert_notice_effect(bool own_alert, std::optional<bool> alert, std::optional<bool> emergency,
+                                             bool receipt, std::string_view originated_by,
+                                             std::string_view calling_user, std::string_view me) {
+  if (alert != false)
+    return {own_alert_after_notice(own_alert, alert, emergency, originated_by.empty() ? calling_user : originated_by, me),
+            false, false};
+  if (originated_by.empty()) {
+    const bool kept = own_alert_after_notice(own_alert, alert, emergency, calling_user, me);
+    return {kept, receipt && own_alert && !kept, false};
+  }
+  if (me.empty() || originated_by != me) return {own_alert, false, false};
+  return {false, own_alert, own_alert && !receipt};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.1.2.1.1 1) with NOTE 1 of clause 6.2.8.1.1: a prearranged group call is an emergency group
+// call when the user requests one, or when the MCPTT emergency state is set by this user's own outstanding emergency
+// alert (annex G.5: "MEA 2"/"MEA 3", the MCPTT emergency state is set). Otherwise an imminent peril request goes on
+// with clause 6.2.8.1.9 (<imminentperil-ind> "true", 10.1.1.2.1.1 2)).
+inline bool group_call_emergency(bool emergency_requested, bool chat, bool own_alert) {
+  return emergency_requested || (!chat && own_alert);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 17.2.2.2.1 (first paragraph; clause 17.2.5.2.1 follows it): an ad hoc group call over the
+// pre-established session only when the MCPTT service configuration document has <allow-adhoc-group-call-support>
+// "true" in the <adhoc-group-call> of the <anyExt> of <on-network> (`supported`: its value, false when the element is
+// absent, TS 24.484 clause 8.4.2.1; nullopt when the document has not been read, which shows no support either).
+// `setting` is mcptt.adhoc_support: "service-config" (the default) applies the rule; "assume" is a lab aid that
+// takes ad hoc group calls as supported whatever the document says, for a configuration management server that does
+// not write the element in the MCPTT service configuration; not for operational use.
+inline bool adhoc_service_allows(std::optional<bool> supported, std::string_view setting) {
+  return setting == "assume" || supported.value_or(false);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 17.2.2.2.1 (2xx steps 1 and 2; clause 17.2.5.2.1 follows it): the ad hoc group call this client set
+// up over the pre-established session is keyed with the security related information of the <preconfigured-group-id>
+// of the REFER's 2xx, and it is in use from its Connect (TS 24.380 clause 9.2.2). The participating function sends the
+// Connect first (clause 17.3.2.2.1, 2xx steps 1 "interact with the media plane", then 2 and 3 the 200 (OK)), so the
+// call's end-to-end security can be judged only once both have arrived, in either order. Each function records one
+// arrival and says whether the call's security is to be checked now (true once, when the second one arrives).
+struct AdhocPreSessionSetup {
+  bool connected = false; // the Connect of the call (TS 24.380 clause 9.2.2.3.5)
+  bool answered = false;  // the REFER's 2xx (TS 24.379 clause 17.2.2.2.1)
+};
+inline bool adhoc_setup_connected(AdhocPreSessionSetup &setup) {
+  const bool due = !setup.connected && setup.answered;
+  setup.connected = true;
+  return due;
+}
+inline bool adhoc_setup_answered(AdhocPreSessionSetup &setup) {
+  const bool due = !setup.answered && setup.connected;
+  setup.answered = true;
+  return due;
+}
+
+//------------------------------------------------------------------------------
+// The MCPTT priority ad hoc group call states of TS 24.379 annex G.14 to G.18 as numbers (the n of "MEAGC n: ..."):
+// MEAGC (emergency ad hoc group call: 1 emergency-gc-capable, 2 emergency-call-requested, 3 emergency-call-granted),
+// MEAG (emergency ad hoc group: 1 no-emergency, 2 in-progress, 3 cancel-pending, 4 confirm-pending), MIAGC (imminent
+// peril ad hoc group call: 1 imminent-peril-gc-capable, 2 imminent-peril-call-requested, 3 imminent-peril-call-granted)
+// and MIAG (imminent peril ad hoc group: 1 no-imminent-peril, 2 in-progress, 3 cancel-pending, 4 confirm-pending).
+struct AdhocPriorityStates {
+  int meagc = 1, meag = 1, miagc = 1, miag = 1;
+  bool operator==(const AdhocPriorityStates &) const = default;
+};
+
+//------------------------------------------------------------------------------
+// The request of a priority ad hoc group call ("emergency" or "imminent"; anything else leaves the states):
+//   TS 24.379 clause 6.2.8.1.21: 3) MEAGC 2, 4) MEAG 4;
+//   TS 24.379 clause 6.2.8.1.25 1) (when MIAGC 1 and MEAG 1): b) MIAGC 2, c) MIAG 4.
+// The ad hoc group is new with each call, so the preconditions of clause 6.2.8.1.25 1) hold at the call's start.
+inline AdhocPriorityStates adhoc_priority_requested(AdhocPriorityStates s, std::string_view priority) {
+  if (priority == "emergency") {
+    s.meagc = 2;
+    s.meag = 4;
+  } else if (priority == "imminent" && s.miagc == 1 && s.meag == 1) {
+    s.miagc = 2;
+    s.miag = 4;
+  }
+  return s;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.2.8.1.22 (a 2xx to the request of an on-demand priority ad hoc group call): 1) MEAGC 2: a) MEAG 2,
+// b) MEAGC 3, c) MIAGC 1 and MIAG 1; 2) MIAGC 2: a) MIAGC 3, b) MIAG 2.
+inline AdhocPriorityStates adhoc_priority_granted(AdhocPriorityStates s) {
+  if (s.meagc == 2) {
+    s.meag = 2;
+    s.meagc = 3;
+    s.miagc = s.miag = 1;
+  } else if (s.miagc == 2) {
+    s.miagc = 3;
+    s.miag = 2;
+  }
+  return s;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.2.8.1.23 (a 4xx, 5xx or 6xx to the request of a priority ad hoc group call): 1) MEAGC 2: a)
+// MEAGC 1, b) MEAG 4 -> MEAG 1; 2) MIAGC 2: a) the confirm-pending MIAG -> MIAG 1 (the clause writes "MIAG 1:
+// confirm-pending"; confirm-pending is MIAG 4, annex G.18), b) MIAGC 1.
+inline AdhocPriorityStates adhoc_priority_refused(AdhocPriorityStates s) {
+  if (s.meagc == 2) {
+    s.meagc = 1;
+    if (s.meag == 4) s.meag = 1;
+  } else if (s.miagc == 2) {
+    if (s.miag == 4) s.miag = 1;
+    s.miagc = 1;
+  }
+  return s;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.2.8.1.26: a re-INVITE within the pre-established session targeted by the REFER of an emergency or
+// imminent peril ad hoc group call, with the <adhoc-emergency-ind> and <imminentperil-ind> of its MCPTT-Info (empty:
+// absent):
+//   1) MEAGC 2: a) no <adhoc-emergency-ind>, or "true", and no <imminentperil-ind>: i) MEAG 2 (if not already),
+//      ii) MEAGC 3;
+//   2) MIAGC 2: a) <imminentperil-ind> "true" or absent: i) MIAGC 3, ii) MIAG 2; or b) <imminentperil-ind> "false" with
+//      <adhoc-emergency-ind> "true": MEAG 2. In b) the request was denied (the NOTE: the user takes part at the
+//      emergency level), and the clause leaves MIAGC and MIAG as they were; they go back to "MIAGC 1" and (from
+//      "MIAG 4: confirm-pending") "MIAG 1" here, as a refusal does (clause 6.2.8.1.23 2)), so that the release
+//      (clause 6.2.8.1.27) and a later request (clause 6.2.8.1.25 1)) find them as after a refusal.
+inline AdhocPriorityStates adhoc_pre_priority_reinvite(AdhocPriorityStates s, std::optional<bool> adhoc_emergency,
+                                                       std::optional<bool> imminent) {
+  if (s.meagc == 2) {
+    if (adhoc_emergency != false && !imminent.has_value()) {
+      s.meag = 2;
+      s.meagc = 3;
+    }
+  }
+  if (s.miagc == 2) {
+    if (imminent != false) {
+      s.miagc = 3;
+      s.miag = 2;
+    } else if (adhoc_emergency == true) {
+      s.meag = 2;
+      s.miagc = 1;
+      if (s.miag == 4) s.miag = 1;
+    }
+  }
+  return s;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.2.8.1.27 (the release of a priority ad hoc group call in progress or being established):
+//   1) MEAGC 2: a) MEAGC 1, b) the confirm-pending MEAG -> MEAG 1 (the clause writes "MEAG 3: confirm-pending";
+//      confirm-pending is MEAG 4, annex G.15);
+//   2) MIAGC 2: a) MIAGC 1, b) the confirm-pending MIAG (written "MIAG 3"; MIAG 4, annex G.18) -> MIAG 1;
+//   3) the granted emergency call (written "MEAGC 2: emergency-call-granted"; granted is MEAGC 3, annex G.14): a) MEAG 1,
+//      b) MEAGC 1;
+//   4) the granted imminent peril call (written "MIAGC 2: imminent peril-call-granted"; MIAGC 3, annex G.17): a) MIAG 1,
+//      b) MIAGC 1.
+inline AdhocPriorityStates adhoc_priority_released(AdhocPriorityStates s) {
+  if (s.meagc == 2) {
+    s.meagc = 1;
+    if (s.meag == 4) s.meag = 1;
+  }
+  if (s.miagc == 2) {
+    s.miagc = 1;
+    if (s.miag == 4) s.miag = 1;
+  }
+  if (s.meagc == 3) s.meag = s.meagc = 1;
+  if (s.miagc == 3) s.miag = s.miagc = 1;
+  return s;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 17.2.2.2.1, re-INVITE steps 1) and 2): a re-INVITE within the pre-established session targeted by
+// this client's REFER for an ad hoc group call ("emergency", "imminent" or "normal": `priority`), with the
+// <adhoc-emergency-ind> and <imminentperil-ind> of its MCPTT-Info (nullopt: absent) and its Resource-Priority header
+// field (empty: none):
+//   1) for an emergency or imminent peril request, clause 6.2.8.1.26 (adhoc_pre_priority_reinvite); the call's level
+//      becomes "emergency" when the imminent peril request was denied with the group in an emergency (clause
+//      6.2.8.1.26 2) b) and its NOTE: the user takes part at the emergency level);
+//   2) the Resource-Priority checked for: `resource_priority` is the value found (nullopt: none); what the UE does with
+//      it is outside the specification (TS 24.229).
+struct AdhocPriorityReinvite {
+  AdhocPriorityStates states;
+  std::string priority;
+  std::optional<std::string> resource_priority;
+};
+inline AdhocPriorityReinvite adhoc_priority_reinvite(AdhocPriorityStates s, std::string_view priority,
+                                                     std::optional<bool> adhoc_emergency, std::optional<bool> imminent,
+                                                     std::string_view resource_priority) {
+  AdhocPriorityReinvite out{s, std::string(priority), std::nullopt};
+  if (priority != "normal") {
+    out.states = adhoc_pre_priority_reinvite(s, adhoc_emergency, imminent);
+    if (priority == "imminent" && out.states.miagc == 1 && out.states.meag == 2) out.priority = "emergency";
+  }
+  if (!resource_priority.empty()) out.resource_priority = std::string(resource_priority);
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// The MCPTT emergency private call states of this client as numbers (the n of "MEPC n: ..."): MEPC (annex G.11: 1
+// emergency-pc-capable, 2 emergency-pc-requested, 3 emergency-pc-granted), MEPP (annex G.10, the state of the private
+// call: 1 no-emergency, 2 in-progress, 3 cancel-pending, 4 confirm-pending) and MPEA (annex G.12: 1 no-alert, 2
+// emergency-alert-confirm-pending, 3 emergency-alert-initiated, 4 emergency-alert-cancel-pending).
+struct PrivatePriorityStates {
+  int mepc = 1, mepp = 1, mpea = 1;
+  bool operator==(const PrivatePriorityStates &) const = default;
+};
+
+//------------------------------------------------------------------------------
+// The private call's priority states when its MCPTT session is released (by either side, on demand or within the
+// pre-established session, TS 24.380 clause 9.2.2):
+//   TS 24.379 clause 6.2.8.1.18 1) (MEPC 2, the emergency private call being established): a) MEPC 1, b) MEPP 4 ->
+//   MEPP 1, c) MPEA 2 -> MPEA 1.
+// Beyond the clause, the end of the call: MEPC 1 (annex G.11: no emergency private call it originated), MEPP 1 (the
+// state of the private call, annex G.10, which has ended) and MPEA 1 (annex G.12: an alert targeted to a user ends with
+// the "end of call (if system policy)"; the policy of this client).
+inline PrivatePriorityStates private_priority_released(PrivatePriorityStates s) {
+  if (s.mepc == 2) {
+    s.mepc = 1;
+    if (s.mepp == 4) s.mepp = 1;
+    if (s.mpea == 2) s.mpea = 1;
+  }
+  s.mepc = s.mepp = s.mpea = 1; // the end of the call
+  return s;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 11.1.6.2.1.3, 11.1.6.2.1.4 (on-demand) and 11.1.6.2.2.5 (the release by the media plane that keeps
+// the pre-established session): the end of the ambient listening call whose dialog (for a call over the session, its
+// "pre-call-..." identifier) is `dialog`. Returns the cached data of that call, cleared from `cache` (11.1.6.2.2.5 3):
+// a) the ambient listening client role and b) the ambient listening type), or nullopt when the dialog is not the
+// ambient listening call's. Cache: a type with `dialog`, `type` and `role` members (Client::AmbientCall).
+template <class Cache> std::optional<Cache> ambient_call_ended(std::optional<Cache> &cache, std::string_view dialog) {
+  if (!cache || cache->dialog != dialog) return std::nullopt;
+  return std::exchange(cache, std::nullopt);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.6.2.2.5 1), 2) (and clauses 11.1.6.2.1.3, 11.1.6.2.1.4): whether the user may be told that the
+// ambient listening call has ended: never for the "listened-to MCPTT user", may for the "listening MCPTT user".
+inline bool ambient_end_indicated(std::string_view role) { return role == "listening"; }
+
+//------------------------------------------------------------------------------
+// The names of the priority ad hoc group call states (TS 24.379 annex G.14 to G.18), for the status file.
+inline std::string meagc_name(int n) {
+  return n == 3 ? "MEAGC 3: emergency-call-granted" : n == 2 ? "MEAGC 2: emergency-call-requested"
+                                                             : "MEAGC 1: emergency-gc-capable";
+}
+inline std::string meag_name(int n) {
+  return n == 4 ? "MEAG 4: confirm-pending" : n == 3 ? "MEAG 3: cancel-pending" : n == 2 ? "MEAG 2: in-progress"
+                                                                                         : "MEAG 1: no-emergency";
+}
+inline std::string miagc_name(int n) {
+  return n == 3 ? "MIAGC 3: imminent-peril-call-granted" : n == 2 ? "MIAGC 2: imminent-peril-call-requested"
+                                                                  : "MIAGC 1: imminent-peril-gc-capable";
+}
+inline std::string miag_name(int n) {
+  return n == 4 ? "MIAG 4: confirm-pending" : n == 3 ? "MIAG 3: cancel-pending" : n == 2 ? "MIAG 2: in-progress"
+                                                                                         : "MIAG 1: no-imminent-peril";
+}
+
+//------------------------------------------------------------------------------
+// What the client does with a SIP INFO request of TS 24.379 clause 11.1.6.2.2.4.
+struct AmbientReleaseInfo {
+  int status = 200;         // 3) the SIP 200 (OK) response
+  bool indicate = false;    // 2) the listening user is told the ambient listening call is being terminated
+  bool keep_reason = false; // the call's <release-reason>, for its end (4): clause 11.1.6.2.2.5)
+};
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.6.2.2.4: a SIP INFO request in the dialog of the pre-established session "containing an
+// application/vnd.3gpp.mcptt-info+xml MIME body containing a <release-reason> element" (sent by the participating
+// function, clause 11.1.6.3.2.3, with the g.3gpp.mcptt-info package of annex J.2): nothing (std::nullopt, the INFO is
+// not of this clause) for another Info-Package or no <release-reason>. role is the cached ambient listening client
+// role of the ambient listening call over the session ("listening" or "listened-to"), empty without one:
+//   1) "listened-to MCPTT user": no indication that the call is being terminated;
+//   2) "listening MCPTT user": an indication to the user that it is being terminated (a "should");
+//   3) the SIP 200 (OK) response, whatever the role;
+//   4) clause 11.1.6.2.2.5 follows on the media plane's release of the call (TS 24.380 clause 9.2, the Disconnect):
+//      the reason is kept for it when an ambient call is over the session.
+inline std::optional<AmbientReleaseInfo> ambient_release_info(std::string_view info_package,
+                                                              std::string_view release_reason, std::string_view role) {
+  if (info_package != "g.3gpp.mcptt-info" || release_reason.empty()) return std::nullopt;
+  AmbientReleaseInfo outcome;
+  outcome.indicate = role == "listening";
+  outcome.keep_reason = role == "listening" || role == "listened-to";
+  return outcome;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 21.2.2.1 (OMA NMS clauses 5.3.2.12 to 5.3.2.15 and 6.8): the SelectionCriteria of an object search
+// as the words of "mcdata-msgstore search" give it:
+//   <name>=<value>           an Attribute criterion (an exact match, e.g. From=<MCData ID>, Conversation-Id=<id>)
+//   flag=<flag>              a Flag criterion: the flag is set;   noflag=<flag>: it is not
+//   since=<time> before=<time>  one Date criterion, minDate (inclusive) and/or maxDate (exclusive), xsd:dateTimeStamp
+//   text=<string>            AllTextAttributes;   word=<word>: WholeWord;   file=<name>: FileName
+//   or | not                 the operator of the criteria (And otherwise)
+//   scope=<folder> [flat]    the search scope, without its subfolders with "flat" (nonRecursiveScope)
+//   sort=date|<attribute>[:asc|:desc]   a sort criterion (descending by default)
+//   max=<n> cursor=<cursor>  the size of a batch and the cursor of the previous one
+struct StoreSearch {
+  struct Criterion {
+    std::string type, name, value;
+  };
+  struct Sort {
+    std::string type, name, order;
+  };
+  std::vector<Criterion> criteria;
+  std::string logical = "And";
+  std::vector<Sort> sort;
+  std::string scope, cursor;
+  bool non_recursive = false;
+  unsigned max_entries = 0;
+};
+
+inline StoreSearch store_search(const std::vector<std::string> &words) {
+  StoreSearch search;
+  std::string since, before;
+  for (const auto &word : words) {
+    if (word == "or" || word == "not") {
+      search.logical = word == "or" ? "Or" : "Not";
+      continue;
+    }
+    if (word == "flat") {
+      search.non_recursive = true;
+      continue;
+    }
+    const auto eq = word.find('=');
+    if (eq == std::string::npos || eq == 0)
+      throw std::invalid_argument("search criterion is name=value, flag=<flag>, or, not or flat");
+    const auto key = word.substr(0, eq), value = word.substr(eq + 1);
+    if (key == "flag" || key == "noflag")
+      search.criteria.push_back({"Flag", value, key == "flag" ? "true" : "false"});
+    else if (key == "since")
+      since = value;
+    else if (key == "before")
+      before = value;
+    else if (key == "text")
+      search.criteria.push_back({"AllTextAttributes", {}, value});
+    else if (key == "word")
+      search.criteria.push_back({"WholeWord", {}, value});
+    else if (key == "file")
+      search.criteria.push_back({"FileName", {}, value});
+    else if (key == "scope")
+      search.scope = value;
+    else if (key == "cursor")
+      search.cursor = value;
+    else if (key == "max") {
+      if (value.empty() || value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument("max=<number of entries>");
+      search.max_entries = static_cast<unsigned>(std::stoul(value));
+    } else if (key == "sort") {
+      const auto colon = value.rfind(':');
+      const auto suffix = colon == std::string::npos ? std::string{} : value.substr(colon + 1);
+      const bool ordered = suffix == "asc" || suffix == "desc";
+      const auto name = ordered ? value.substr(0, colon) : value;
+      if (name.empty()) throw std::invalid_argument("sort=date|<attribute>[:asc|:desc]");
+      search.sort.push_back({name == "date" ? "Date" : "Attribute", name == "date" ? std::string{} : name,
+                             suffix == "asc" ? "Ascending" : "Descending"});
+    } else {
+      search.criteria.push_back({"Attribute", key, value});
+    }
+  }
+  if (!since.empty() || !before.empty()) {
+    // OMA NMS clause 6.8: "minDate={minDate}&maxDate={maxDate}", either alone too.
+    std::string range = since.empty() ? std::string{} : "minDate=" + since;
+    if (!before.empty()) range += (range.empty() ? "" : "&") + ("maxDate=" + before);
+    search.criteria.push_back({"Date", {}, range});
+  }
+  return search;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 21.2.18.1 step 1 c) (OMA NMS clause 6.14.3): the query string of "mcdata-msgstore folder <id>
+// [subfolders|objects|all] [max=<n>] [cursor=<cursor>] [counts]": listFilter (All by default: without it the store
+// lists neither the subfolders nor the objects), path=Yes, the batch and its cursor (already percent-encoded by the
+// caller), and with "counts" the computed attributes of OMA NMS Appendix J.
+inline std::string store_folder_query(const std::vector<std::string> &words, const std::string &encoded_cursor = {}) {
+  std::string filter = "All", query;
+  for (const auto &word : words) {
+    if (word == "subfolders" || word == "objects" || word == "all")
+      filter = word == "subfolders" ? "Subfolders" : word == "objects" ? "Objects" : "All";
+    else if (word.starts_with("max=") && word.size() > 4 && word.size() < 11 &&
+             word.find_first_not_of("0123456789", 4) == std::string::npos)
+      query += "&maxEntries=" + word.substr(4);
+    else if (word == "counts")
+      for (const auto *name : {"MsgCount", "UnreadMsgCount", "SubtreeMsgCount", "SubtreeUnreadMsgCount", "SubtreeSize"})
+        query += std::string("&attrFilter=") + name;
+    else if (!word.starts_with("cursor="))
+      throw std::invalid_argument("folder <id> [subfolders|objects|all] [max=<n>] [cursor=<cursor>] [counts]");
+  }
+  if (!encoded_cursor.empty()) query += "&fromCursor=" + encoded_cursor;
+  return "?listFilter=" + filter + "&path=Yes" + query;
 }
 
 } // namespace mcx::client_rules

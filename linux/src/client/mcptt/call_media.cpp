@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Call state, the on-network floor participant's messages and the received media of an MCPTT call.
@@ -178,11 +178,16 @@ void Client::implicit_floor_answered() {
   // TS 24.380 clause 14.3.4 and the "mc_granted" semantics of clause 12.1 (NOTE 3): the answer's "mc_granted" grants
   // the floor; the participant has permission as on a Floor Granted (clause 6.2.4.3.2), with the answer's "mc_ssrc".
   if (remote_->granted) {
+    audio_ssrc_ = remote_->granted_audio_ssrc ? remote_->granted_audio_ssrc : local_.audio_ssrc;
+    // The grant is applied to the participant state machine as a Floor Granted with the fields clause 8.2.5 requires
+    // (validate_on_network_floor); the answer gives no Duration (the T2 of the server, 0 here: unknown) and the
+    // negotiated "mc_priority" as the granted priority.
     FloorPacket granted;
     granted.type = FloorType::Granted;
     granted.ssrc = floor_ssrc_to_send();
+    granted.fields = {duration_field(0), priority_field(remote_->floor_priority.value_or(0)),
+                      audio_ssrc_field(audio_ssrc_)};
     floor_timers_.receive(granted, monotonic_ms());
-    audio_ssrc_ = remote_->granted_audio_ssrc ? remote_->granted_audio_ssrc : local_.audio_ssrc;
     talking_ = true;
     requesting_ = false;
     next_audio_ = monotonic_ms();
@@ -231,10 +236,18 @@ void Client::call_state(std::string_view id, SipCallState state, int code) {
       mcdata_media_dialog_.clear();
       if (mcdata_media_result_.is_object() && mcdata_media_result_.value("state", "") != "sent")
         mcdata_media_result_["state"] = "released";
-      mcdata_media_.reset();
+      mcdata_media_release_endpoint();
       mcdata_media_pending_.clear();
       mcdata_media_role_.clear();
       mcdata_media_session_ = false;
+      // The communication's own group and peer go with it, as on the user's release (mcdata_media_close): a later
+      // one-to-one communication's payload is opened with the PCK of its sender (mcdata_media_origin), not looked up
+      // as a group's.
+      mcdata_session_group_.clear();
+      mcdata_session_adhoc_ = false;
+      mcdata_media_group_.clear();
+      mcdata_media_peer_.clear();
+      mcdata_media_key_.reset();
       event("mcdata_media_released", {{"dialog", std::string(id)}, {"status", code}});
     }
     return;
@@ -245,6 +258,7 @@ void Client::call_state(std::string_view id, SipCallState state, int code) {
       call_answered_ = true;
       implicit_floor_answered();
     }
+    if (id == dialog_) own_setup_hidden_ = false; // established: its setup is over
     if (ambient_ && id == ambient_->dialog) {
       if (dialog_ != id) return; // yielded to another call
       if (ambient_->role == "listened-to") {
@@ -276,18 +290,19 @@ void Client::call_state(std::string_view id, SipCallState state, int code) {
     if (dialog_ == id) {
       clear_call_state();
     }
-    if (ambient_ && id == ambient_->dialog) {
-      // TS 24.379 clause 11.1.6.2.1.3 and clause 11.1.6.2.1.4: clear the cached role and type. Only a listening user
-      // may be told that the call ended.
-      last_ambient_ = {{"type", ambient_->type},
-                       {"role", ambient_->role},
-                       {"peer", ambient_->peer},
-                       {"release_allowed", ambient_->release_allowed},
-                       {"null_alert", ambient_->null_alert},
-                       {"release_reason", ambient_->release_reason},
+    // TS 24.379 clauses 11.1.6.2.1.3, 11.1.6.2.1.4 and 11.1.6.2.2.5 3) a), b) (a Disconnect that keeps the
+    // pre-established session ends the call over it, pre_session_message): the cached role and type cleared. Only a
+    // listening user may be told that the call ended (clause 11.1.6.2.2.5 1), 2)).
+    if (const auto ended = client_rules::ambient_call_ended(ambient_, id)) {
+      last_ambient_ = {{"type", ended->type},
+                       {"role", ended->role},
+                       {"peer", ended->peer},
+                       {"release_allowed", ended->release_allowed},
+                       {"null_alert", ended->null_alert},
+                       {"release_reason", ended->release_reason},
                        {"status", code}};
-      event(ambient_->role == "listening" ? "ambient_call_terminated" : "ambient_call_cleared", last_ambient_);
-      ambient_.reset();
+      event(client_rules::ambient_end_indicated(ended->role) ? "ambient_call_terminated" : "ambient_call_cleared",
+            last_ambient_);
     }
     event("call_disconnected", {{"status", code}, {"dialog", std::string(id)}});
   }
@@ -304,7 +319,16 @@ void Client::clear_call_state() {
   awaiting_answer_key_ = false;
   dialog_.clear();
   pending_answer_.reset();
+  call_key_wait_.reset(); // an invitation that ended while waiting for its broadcast group's GMK
   priority_pending_ = false;
+  adhoc_setup_.reset(); // the call's REFER answers nothing any more
+  // TS 24.379 clause 6.2.8.1.17 1) c) (also for a REFER's call released before its re-INVITE, clause 10.1.2.2.2.1): the
+  // call released in "MEGC 2: emergency-call-requested" while the alert sent with it is "MEA 2: emergency-alert-
+  // confirm-pending": "MEA 1: no-alert". Granted ("MEGC 3", 3)), the release leaves the alert state as it is.
+  if (alert_pending_ == "call" && !emergency_call_granted_) alert_pending_.clear();
+  emergency_call_granted_ = false;
+  pre_refer_priority_.clear();
+  own_setup_hidden_ = false;
   if (!conference_subscription_.empty()) {
     if (retired_conferences_.size() >= 32) retired_conferences_.erase(retired_conferences_.begin());
     retired_conferences_[conference_subscription_] = session_uri_;
@@ -323,10 +347,7 @@ void Client::clear_call_state() {
   mix_talkers(true);
   talkers_.clear();
   media_flow_stopped_ = floor_overridden_ = floor_overriding_ = granted_dual_ = release_dual_ = false;
-  if (status_.value("media_rendering", false)) {
-    status_["media_rendering"] = false;
-    event("media_rendering", {{"on", false}});
-  }
+  media_rendering_ended();
   transmit_.clear();
   multicast_leave(false);
 
@@ -361,8 +382,15 @@ void Client::clear_call_state() {
   saved_mepp_.reset();
   fta_not_selected_ = false;
   first_to_answer_ = false;
-  mepc_ = mepp_ = mpea_ = 1;
+  // TS 24.379 clause 6.2.8.1.18 1) a) to c), then the end of the call (client_rules::private_priority_released).
+  const auto private_states = client_rules::private_priority_released({mepc_, mepp_, mpea_});
+  mepc_ = private_states.mepc;
+  mepp_ = private_states.mepp;
+  mpea_ = private_states.mpea;
   adhoc_priority_ = "normal";
+  // TS 24.379 clause 6.2.8.1.27 (clauses 17.2.3.x and 17.2.4.x): the priority ad hoc group call states on the call's
+  // release (by the user or the server, on demand or over the pre-established session, TS 24.380 clause 9.2.2).
+  adhoc_states_ = client_rules::adhoc_priority_released(adhoc_states_);
   adhoc_criteria_.clear();
   adhoc_broadcast_ = false;
   private_alerts_.clear();
@@ -566,6 +594,7 @@ void Client::floor_message(FloorPacket packet, bool multicast) {
     talking_ = true;
     requesting_ = false;
     floor_overridden_ = false;
+    media_rendering_ended(); // this client's own talk burst; media received in it is reported anew
     // TS 24.380 clause 6.2.4.4.2 step 4: the G-bit (Dual floor) stores the overriding without revoke indication.
     floor_overriding_ = granted_dual_ = (indicator_of(packet) & client_rules::floor_indicator_dual_floor) != 0;
     next_audio_ = monotonic_ms();
@@ -602,6 +631,7 @@ void Client::floor_message(FloorPacket packet, bool multicast) {
     mix_talkers(true);
     talkers_.clear();
     floor_overridden_ = false;
+    media_rendering_ended(); // the talk burst is over (clause 6.2.4.3.2)
     status_["multi_talker"] = status_["dual_floor"] = false;
     // TS 24.380 clause 6.2.4.6.4 step 6: in a session initiated as a broadcast group call, "shall indicate to the
     // MCPTT client the media transmission is completed" and enter 'Releasing'.
@@ -609,6 +639,7 @@ void Client::floor_message(FloorPacket packet, bool multicast) {
         floor_timers_.state() == FloorParticipantState::Releasing)
       floor_event("broadcast_transmission_completed", {{"dialog", dialog_}});
   } else if (packet.type == FloorType::Taken) {
+    media_rendering_ended(); // a new talk burst (clause 6.2.4.3.3): its media is reported again
     const auto previous_owner = status_.value("floor_owner", std::string{});
     const auto previous_ssrc = receive_ssrc_;
     receive_ssrc_ = 0;
@@ -653,6 +684,31 @@ void Client::has_permission_floor_idle(const FloorPacket &packet) {
   status_["dual_floor"] = false;
   talkers_status();
   floor_event("dual_floor_ended", {{"role", overriding ? "overriding" : "overridden"}});
+}
+
+//------------------------------------------------------------------------------
+// The end of the received media's rendering: T103 expiry, a Floor Idle or Floor Taken (the talk burst is over, or
+// another begins), this client's Floor Granted, the call's end. The next RTP media received is reported again
+// ("media_rendering" on), so the rendering TS 24.380 clauses 6.2.4.x "R: RTP Media" ask for is seen per talk burst.
+void Client::media_rendering_ended() {
+  if (!status_.value("media_rendering", false)) return;
+  status_["media_rendering"] = false;
+  status_["media_rendering_state"] = "";
+  event("media_rendering", {{"on", false}});
+}
+
+//------------------------------------------------------------------------------
+// The name of a floor participant state (TS 24.380 clause 6.2.4), as the status file's "floor_state" gives it.
+const char *Client::floor_state_name(FloorParticipantState state) {
+  switch (state) {
+  case FloorParticipantState::NoPermission: return "NoPermission";
+  case FloorParticipantState::PendingRequest: return "PendingRequest";
+  case FloorParticipantState::HasPermission: return "HasPermission";
+  case FloorParticipantState::PendingRelease: return "PendingRelease";
+  case FloorParticipantState::Queued: return "Queued";
+  case FloorParticipantState::Releasing: return "Releasing";
+  }
+  return "";
 }
 
 //------------------------------------------------------------------------------
@@ -921,6 +977,10 @@ void Client::audio_packet(const Datagram &datagram, bool multicast) {
   // Without floor control no Floor Taken names the sender's SSRC: the first one
   // heard is followed (TS 24.379 clause 11.1.2).
   if (no_floor() && !receive_ssrc_) receive_ssrc_ = wire_ssrc(datagram.bytes, false);
+  // TS 24.380 clause 6.2.4.6.6 1.: in 'U: pending Release' RTP media received is rendered whoever sends it (no Floor
+  // Taken has named a talker since this client had the floor): the first sender heard is followed, as above.
+  if (!receive_ssrc_ && floor_timers_.state() == FloorParticipantState::PendingRelease)
+    receive_ssrc_ = wire_ssrc(datagram.bytes, false);
   // TS 24.380 clauses 6.2.4.5.8 and 8.2.9: in a multi-talker or dual floor call each granted talker's stream (its SSRC
   // of the List of SSRCs, or of the Floor Taken of each talker) is received and mixed with the others.
   const auto ssrc = wire_ssrc(datagram.bytes, false);
@@ -938,10 +998,15 @@ void Client::audio_packet(const Datagram &datagram, bool multicast) {
   if (rtp.payload_type != local_.payload_type || rtp.ssrc != ssrc) return;
   kept_rtp(datagram.bytes);
   floor_timers_.media_received(monotonic_ms());
-  // TS 24.380 clauses 6.2.4.3.4, 6.2.4.4.7 ...: "request the MCPTT client to start rendering the received RTP media".
-  if (!status_.value("media_rendering", false)) {
+  // TS 24.380 clauses 6.2.4.3.4, 6.2.4.4.7, 6.2.4.6.6 1. ...: "request the MCPTT client to start rendering the
+  // received RTP media". Reported once per talk burst (media_rendering_ended) and again in each floor participant
+  // state the media goes on arriving in (each state's "R: RTP Media" asks for it: e.g. the user's release in the
+  // middle of another's media, 'U: has permission' -> 'U: pending Release', clause 6.2.4.6.6 1.), with that state.
+  const auto *rendering_state = floor_state_name(floor_timers_.state());
+  if (!status_.value("media_rendering", false) || status_.value("media_rendering_state", "") != rendering_state) {
     status_["media_rendering"] = true;
-    event("media_rendering", {{"on", true}});
+    status_["media_rendering_state"] = rendering_state;
+    event("media_rendering", {{"on", true}, {"floor_state", rendering_state}});
   }
   if (talker) {
     if (!talker->codec) talker->codec = std::make_unique<AmrWbCodec>();
@@ -953,6 +1018,7 @@ void Client::audio_packet(const Datagram &datagram, bool multicast) {
     status_["received_packets"] = status_["received_packets"].get<unsigned>() + 1;
     return;
   }
+  conceal_lost_speech(datagram.bytes, sender, monotonic_ms()); // media.reorder_ms: silence for the frames lost
   auto pcm = codec_.decode(unpack_amr_wb(rtp.payload, local_.octet_aligned));
   capture_speech(pcm, receive_ssrc_, sender, monotonic_ms()); // media.speech_dir: for an agent
   deliver_received_audio(pcm);

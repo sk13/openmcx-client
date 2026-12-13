@@ -1,11 +1,12 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.app.security
 
 import android.security.keystore.KeyProperties
 import android.security.keystore.KeyProtection
+import org.openmcx.client.security.CrlRevocation
 import org.openmcx.client.security.Pem
 import java.net.Socket
 import java.security.KeyStore
@@ -14,7 +15,6 @@ import java.security.PrivateKey
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
-import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509ExtendedKeyManager
 
 /**
@@ -44,6 +44,9 @@ object ClientCredentials {
 
     fun remove() = keyStore().deleteEntry(ALIAS)
 
+    /** The installed certificate (the leaf of the chain), or null. */
+    fun certificate(): X509Certificate? = runCatching { keyStore().getCertificate(ALIAS) as? X509Certificate }.getOrNull()
+
     /**
      * Make a new EC P-256 key in the Keystore for activation (MCX Admin slice F2): it never
      * leaves the device; the Credential Service certifies it (installCertificate).
@@ -69,14 +72,16 @@ object ClientCredentials {
         store.setKeyEntry(ALIAS, key, null, Pem.certificates(certificatePem).toTypedArray())
     }
 
-    /** A TLS context presenting the Keystore key and trusting only [caPem]. */
-    fun sslContext(caPem: String): SSLContext {
+    /**
+     * A TLS context presenting the Keystore key and trusting only [caPem]; with [revocation], the peer's certificates
+     * are checked against the CRLs of their distribution points too (TS 33.310 clause 6.3.1, TS 33.180 clause 6.1.1).
+     */
+    fun sslContext(caPem: String, revocation: CrlRevocation? = null): SSLContext {
         val store = keyStore()
         val key = store.getKey(ALIAS, null) as? PrivateKey ?: throw IllegalStateException("no client key installed")
         val chain = store.getCertificateChain(ALIAS).map { it as X509Certificate }.toTypedArray()
-        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-            .apply { init(Pem.trustStore(Pem.certificates(caPem))) }
-        return SSLContext.getInstance("TLS").apply { init(arrayOf(KeyManager(key, chain)), tmf.trustManagers, null) }
+        val trust = Pem.trustManagers(Pem.trustStore(Pem.certificates(caPem)), revocation)
+        return SSLContext.getInstance("TLS").apply { init(arrayOf(KeyManager(key, chain)), trust, null) }
     }
 
     private class KeyManager(private val key: PrivateKey, private val chain: Array<X509Certificate>) : X509ExtendedKeyManager() {
@@ -85,7 +90,11 @@ object ClientCredentials {
         override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?) = arrayOf(ALIAS)
         override fun getCertificateChain(alias: String?) = chain
         override fun getPrivateKey(alias: String?) = key
-        override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?) = null
-        override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?) = null
+        // The TLS server of an msrps connection the server opens to this client (RFC 4975 §14.1, RFC 6135): the same
+        // certificate, for a key of its type.
+        private fun serverAlias(keyType: String?) = ALIAS.takeIf { keyType == null || keyType.substringBefore('_') == key.algorithm }
+        override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?) = serverAlias(keyType)?.let { arrayOf(it) }
+        override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?) = serverAlias(keyType)
+        override fun chooseEngineServerAlias(keyType: String?, issuers: Array<out Principal>?, engine: SSLEngine?) = serverAlias(keyType)
     }
 }

@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The OpenMCX MC client (mcx-client): an MCPTT client (TS 24.379) with its floor participant
+// The OpenMCS MC client (mcx-client): an MCPTT client (TS 24.379) with its floor participant
 // (TS 24.380), and as configured an MCData client (TS 24.282, TS 24.582) and an MCVideo client
 // (TS 24.281, TS 24.581), their key management and protection (TS 33.180), location reporting
 // (TS 24.379 clause 13.3, TS 24.545), group and configuration management (TS 24.481, TS 24.484).
@@ -17,6 +17,7 @@
 #pragma once
 
 #include "activation.hpp"
+#include "adhoc_refer.hpp"
 #include "client_rules.hpp"
 #include "handoff.hpp"
 #include "transport_key_config.hpp"
@@ -48,6 +49,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <ctime>
@@ -67,7 +69,7 @@ namespace mcx {
 inline volatile std::sig_atomic_t stopping = 0;
 
 //------------------------------------------------------------------------------
-// The SIGINT and SIGTERM handler (OpenMCX process control, not 3GPP): ends the run loop.
+// The SIGINT and SIGTERM handler (OpenMCS process control, not 3GPP): ends the run loop.
 inline void stop_signal(int /*signal_number*/) { stopping = 1; }
 
 //------------------------------------------------------------------------------
@@ -75,6 +77,9 @@ inline void stop_signal(int /*signal_number*/) { stopping = 1; }
 // client uses it, registering the MCData and MCVideo services it is configured for.
 inline SipConfig client_sip_config(const Json &cfg, bool disable_tls) {
   auto config = sip_config(cfg, disable_tls);
+  // TS 33.180 clause 6.1.1 (TS 33.310 clauses 6.1.1 and 6.1a): the CRL file checks the SIP core's chain as it checks
+  // the HTTPS servers' ("tls.crl_file", read again at each TLS handshake).
+  config.tls.crl_file = crl_file(cfg);
   // TS 24.379 clause 6.2.3.1.1 step 5: the 200 (OK) to an incoming INVITE says refresher=uas.
   config.uas_refresher = true;
   // TS 24.379 clause 6.2.3.1.1 step 2 (automatic commencement; clause 6.2.3.1.2 for group calls, clauses 6.2.3.2.1
@@ -110,6 +115,14 @@ inline SipConfig client_sip_config(const Json &cfg, bool disable_tls) {
   // (the SDP media type "control" of RFC 2327, removed by RFC 4566 section 8.2.1). Not "+sip.message" for MCData's MSRP
   // (m=message): RFC 4569 defines it, which TS 24.229 does not cite (Known limitations "Media feature tags").
   config.media_feature_tags = cfg.contains("mcvideo") ? ";audio;video;application" : ";audio;application";
+  // TS 24.229 clause 5.1.3.1: "Upon generating an initial INVITE request, the UE shall include the Accept header field
+  // with "application/sdp", the MIME type associated with the 3GPP IM CN subsystem XML body (see subclause 7.6.1) and
+  // any other MIME type the UE is willing and capable to accept": the multipart bodies of the MC services' answers and
+  // the info bodies of the services this client uses. An INVITE that names its own Accept keeps it.
+  config.invite_accept =
+      "application/sdp, application/3gpp-ims+xml, multipart/mixed, application/vnd.3gpp.mcptt-info+xml";
+  if (cfg.contains("mcvideo")) config.invite_accept += ", application/vnd.3gpp.mcvideo-info+xml";
+  if (cfg.contains("mcdata")) config.invite_accept += ", application/vnd.3gpp.mcdata-info+xml";
   // sip.access_network_info (off by default), for a test system: the P-Access-Network-Info header field value the
   // client inserts (SipConfig::access_network_info). TS 24.229 clause 5.1.2A.1.1 asks for it "if available to the UE
   // (as defined in the access technology specific annexes)", which no annex defines for plain IP or a VPN; the ETSI
@@ -135,6 +148,9 @@ inline SipConfig client_sip_config(const Json &cfg, bool disable_tls) {
 }
 
 //------------------------------------------------------------------------------
+// Lab use only: append a PCK to the file MCX_PCK_KEYLOGFILE names (core/client.cpp).
+void keylog_pck(const keying::KeyMessage &key, const std::string &user);
+
 // The MC client: one MCPTT client with, as configured, its MCData and MCVideo clients (see the file header).
 class Client {
   Json cfg_, status_;
@@ -202,6 +218,9 @@ class Client {
   // m=application, both parties speak at once and no floor message is exchanged.
   // No floor control in the call: no media plane control channel (TS 24.379 clause 11.1.2), or one with
   // "mc_no_floor_ctrl" (TS 24.380 clauses 14.2.6, 14.3.7).
+  // The end of the received media's rendering (reported "media_rendering" off), and a floor participant state's name.
+  void media_rendering_ended();
+  static const char *floor_state_name(FloorParticipantState state);
   bool no_floor() const { return local_.control == MediaControl::none || local_.no_floor_control; }
 
   // TS 24.380 clauses 14.2.7, 14.3.8 and 8.2 (client_rules::floor_ssrc_to_send, floor_ssrc_received): the SSRC of
@@ -292,6 +311,22 @@ class Client {
   // Warning 136 as TS 24.379 table 4.4.2-2 and TS 24.281 table 4.4.2-2 spell it ("MIKEY-SAKKE"; the <release-reason>
   // value of annex F.1 keeps the schema's "MIKEY-SAKE").
   static constexpr const char *mikey_failed = "399 mcx \"136 authentication of the MIKEY-SAKKE I_MESSAGE failed\"";
+  // TS 24.379 clauses 11.1.1.2.1.2 2) and 11.1.6.2.1.2 2) a) i): the warning text of table 4.4.2-2 with which a client
+  // busy in another call (one private call at a time: <MaxCall> reached, step 1) a)) rejects a private, first-to-answer
+  // or ambient listening INVITE: 124, the maximum number of private calls reached.
+  static constexpr const char *busy_warning = "399 mcx \"124 maximum number of private calls reached\"";
+  // TS 24.379 clause 17.2.2.1.2 1) c), 2) (clause 17.2.2.2.2 over the pre-established session): an ad hoc group call
+  // invitation rejected for its content is answered with "an appropriate reject code [...] and warning texts as
+  // specified in clause 4.4.2": 150 for an MCPTT-Info that names no ad hoc group, the user itself as the caller, or
+  // both the emergency and the imminent peril indications; 100 with the reason when the media cannot be protected (no
+  // security information for the <preconfigured-group-id>, step 7)).
+  static constexpr const char *adhoc_invalid_warning =
+      "399 mcx \"150 invalid combinations of data received in MIME body\"";
+  // Clause 17.2.2.1.2 1) a), 2): an ad hoc group call invitation to a client busy in another call (it has not "enough
+  // resources to handle the call"), the group call limit of one: 486 with warning 103.
+  static constexpr const char *adhoc_busy_warning = "399 mcx \"103 maximum simultaneous MCPTT group calls reached\"";
+  static constexpr const char *adhoc_security_warning =
+      "399 mcx \"100 function not allowed due to no security information for the preconfigured group\"";
 
   std::optional<keying::KeyMessage> offer_private_key(const std::string &target);
 
@@ -338,6 +373,10 @@ class Client {
   // TS 33.180 clauses 7.3.4, 7.3.5, 7.3.11 and 7.3.12: the group whose GMK keys a call on the group: the
   // preconfigured group of a regroup this client was told of (TS 24.379 clause 16), else the group itself.
   std::string key_group_of(const std::string &group) const;
+  // TS 24.380 clause 13.3.3 item 2. A): the group whose GMK keys the media of a call on call_group: key_group_of,
+  // except that a constituent MCPTT group of a temporary MCPTT group (its document's <on-network-regrouped>,
+  // mcptt_temporary_of_) takes the temporary group's GMK when this client holds it; item 1. A) otherwise.
+  std::string call_key_group_of(const std::string &call_group) const;
 
   // TS 33.180 clause 5.7 and annex E.6: the newest usable GMK whose MC group IDs include the group; throws if none.
   keying::KeyMessage gmk_for(const std::string &group) const;
@@ -347,6 +386,27 @@ class Client {
 
   // At the end of a call on another group: the selected group's GMK keys the media again.
   void restore_group_key();
+
+  // TS 33.180 clauses 7.3.4 and 7.3.5 ("the GMK associated to the broadcast group"): the broadcast groups of the
+  // hierarchy calls this client was invited to without holding their GMK. The client learns of such a group only from
+  // the invitation (<mcptt-calling-group-id>, with its selected group in <associated-group-id>); the GMK is then
+  // obtained through a GKTP subscription (TS 24.481 clause 6.3.13.2.1, update_key_subscriptions), kept for later calls
+  // on the group. At most 16 groups.
+  std::set<std::string> broadcast_key_groups_;
+  // A broadcast hierarchy call invited before its broadcast group's GMK is held: answered 183 (Session Progress) at
+  // once and taken again (incoming_group) when the key is installed; refused with 488 when the GKTP subscription is
+  // refused or ended, or after broadcast_key_wait_ms.
+  struct CallKeyWait {
+    std::string key_group;
+    SipMessage invite;
+    std::int64_t deadline_ms = 0;
+  };
+  static constexpr std::int64_t broadcast_key_wait_ms = 10000;
+  std::optional<CallKeyWait> call_key_wait_;
+  // Starts the wait for the broadcast group's GMK; false when it cannot be asked for (the 488 of incoming_group).
+  bool await_broadcast_key(const SipMessage &message, const std::string &broadcast_group);
+  // The waiting call's key installed (or not: refused subscription; key_group empty: from tick, past the deadline).
+  void call_key_wait_done(const std::string &key_group, bool installed);
 
   // TS 24.481 clause 6.3.13.2.1: one GKTP subscription for each further group whose GMK this client needs besides
   // the selected group's: the monitored groups and the preconfigured groups of the regroups it was told of. New ones
@@ -364,7 +424,8 @@ class Client {
   // RFC 6665 section 4.1.2.1: when to refresh a GKTP subscription after its 2xx (Unix seconds).
   std::int64_t key_refresh_time(const SipResponse &response) const;
 
-  void subscribe_affiliation(bool initial);
+  // granted: told whether the subscription was granted (TS 24.379 clause 10.1.4.2.2 step 1 b), group_selection.cpp).
+  void subscribe_affiliation(bool initial, std::function<void(bool)> granted = {});
 
   void refresh_affiliation_subscription(bool mcvideo);
 
@@ -377,6 +438,8 @@ class Client {
   MediaDescription local_;
   std::optional<MediaDescription> remote_;
   UdpSocket audio_, floor_;
+  // The sockets whose readability ends the run loop's SIP wait (client.cpp).
+  std::vector<int> wake_sockets() const;
   // Live audio for the dispatcher (media.live, mcptt/live_audio.cpp; off unless configured): "ptt live" transmits
   // 16 kHz 16-bit mono PCM that arrives on a local UDP port, and every received frame is sent as PCM to another
   // local port; the dispatcher's web service bridges both to the browser. Without media.live the client behaves as
@@ -403,6 +466,8 @@ class Client {
   std::deque<std::function<void()>> pending_;
   std::string token_, dialog_, subscription_, auth_etag_, affiliation_etag_, wav_path_, session_uri_,
       conference_subscription_;
+  // The group of the conference event subscription (its <mcptt-request-uri>, repeated when it is ended).
+  std::string conference_group_;
   std::optional<std::uint32_t> conference_version_;
   // RFC 4575: the participants of the conference notifications (MCPTT ID -> endpoint status), a partial notification
   // applied on top of them.
@@ -477,12 +542,24 @@ class Client {
   bool fta_not_selected_ = false;
   // Ad hoc group call priority learned at setup: "normal", "emergency" or "imminent".
   std::string adhoc_priority_ = "normal";
+  // TS 24.379 annex G.14 to G.18: the priority ad hoc group call states of this client's own ad hoc call (MEAGC, MEAG,
+  // MIAGC, MIAG), set by clauses 6.2.8.1.21, 6.2.8.1.22, 6.2.8.1.23, 6.2.8.1.25, 6.2.8.1.26 and 6.2.8.1.27.
+  client_rules::AdhocPriorityStates adhoc_states_;
   // TS 24.379 clauses 17.1, 17.2.2.1.1 (2xx step 3) and 17.2.2.1.2 step 7: the preconfigured groups whose security
   // related information (GMK, TS 33.180 clause 5.7) protects ad hoc group calls: those configured
   // (mcptt.adhoc_security_groups) and those named by a <preconfigured-group-id>; their GMKs are subscribed to
   // (update_key_subscriptions). adhoc_security_group_: the one of the ad hoc call in progress.
   std::set<std::string> adhoc_security_groups_;
   std::string adhoc_security_group_;
+  // TS 24.379 clause 17.2.2.2.1 (2xx steps 1, 2) with clause 17.3.2.2.1 (2xx steps 1 to 3): over the pre-established
+  // session, the participating function sends the Connect (the media plane) before the REFER's 200 (OK), which names
+  // the <preconfigured-group-id>. adhoc_setup_: this client's ad hoc REFER (setup or rejoin) waiting for its Connect
+  // and its 2xx (client_rules::AdhocPreSessionSetup); the security check (adhoc_pre_session_security) follows the
+  // later of the two.
+  std::optional<client_rules::AdhocPreSessionSetup> adhoc_setup_;
+  void adhoc_pre_session_security();
+  // TS 24.379 clause 17.2.2.2.1 2xx step 2): the GMK of the received <preconfigured-group-id>'s group.
+  void adhoc_pre_session_key(const std::string &received);
 
   bool use_adhoc_security(const std::string &preconfigured);
 
@@ -495,6 +572,12 @@ class Client {
   // Functional aliases (TS 24.379 clause 9A): the alias presented on outgoing calls,
   // the last status-change request, and the alias a redirected call was made to.
   std::string functional_alias_, pending_called_alias_, mode_for_redirect_ = "auto";
+  // The application priority the MCPTT user requested (TS 24.379 clauses 10.1.1.2.1.1 14) f), 10.1.2.2.2.1 3) c) ii)
+  // E), 17.2.2.2.1 12) c) ii) and the like): sent as <user-requested-priority> in the MCPTT-Info of the requests those
+  // clauses name; none: no request. mcptt.user_requested_priority at start, then the "app-priority" command.
+  std::optional<unsigned> app_priority_;
+  // Helper: `info` with this user's <user-requested-priority>, if one is requested (the clauses above).
+  void request_app_priority(McpttInfo &info) const { info.user_requested_priority = app_priority_; }
   std::vector<std::string> requested_aliases_;
   // TS 24.379 clause 9A.2.1.3: the subscription to this user's functional alias status (its dialog, set up before
   // the first status change, clause 9A.2.1.1), whether it was answered, the status changes waiting for that answer,
@@ -509,6 +592,10 @@ class Client {
   std::set<std::string> active_aliases_, takeover_possible_aliases_, takeover_wanted_, aliases_wanted_,
       standing_aliases_;
   std::string alias_publish_open_;
+  // TS 24.379 clause 9A.2.1.3 step 2a: the subscriptions to the users of a functional alias, dialog -> alias, and the
+  // users each alias's last NOTIFY listed (status alias_users; the last answer in alias_follow_result).
+  std::map<std::string, std::string> alias_user_dialogs_;
+  Json alias_users_ = Json::object();
   // TS 24.379 clauses 9A.4.2.1.2 and 9A.4.2.1.3: the binding requests sent (status alias_binding_result).
   unsigned alias_binding_requests_ = 0;
 
@@ -523,6 +610,12 @@ class Client {
   struct ServiceFollowup {
     std::string kind, requester, target;
     bool reported = false;
+    // The follow-up's own call has been placed: until then, the end of another call (the one in progress when the
+    // request came, e.g. the call whose forwarding it is) is not its outcome.
+    bool placed = false;
+    // A remotely initiated group call's <ric-app-level-priority>, for the call placed again (TS 24.379 clause
+    // 10.1.1.2.1.1 p5 4)).
+    std::string priority;
   };
 
   std::optional<ServiceFollowup> followup_;
@@ -672,11 +765,32 @@ class Client {
   // held_ is the transferred user's call with the requester, kept during a transfer (TS 24.379 clause 11.1.8.2.2).
   bool transfer_kept_ = false;
   std::string announced_target_, announced_replaces_, next_call_replaces_;
+  // TS 24.379 clause 11.1.8.2.3 step 3: set while the announced transfer is one by re-INVITE (the roles of the calls
+  // swapped), the <replaces-header-value> of the transfer before it (of the call now held).
+  std::optional<std::string> announced_existing_;
   // TS 24.379 clause 11.1.1.2.1.1 14A) a), 14C) a), a1): the answer mode ("Auto" or "Manual") and the
   // <forwarding-sequence-number> of the latest private call, which a transfer or forwarding of it carries on in its
   // Priv-Answer-Mode and increments; next_priv_answer_mode_ is that Priv-Answer-Mode for the call being placed.
   std::string private_answer_mode_ = "Auto", next_priv_answer_mode_;
   unsigned private_forwarding_sequence_ = 0;
+  // TS 24.379 clause 11.1.1.2.1.1 14C) b) to e) and clause 11.1.1.2.2.1 8) c) ii) E) to G) (annex F.1.2
+  // mcpttIdListType): the <forwarding-immediate-list> and <forwarding-other-list> of a forwarded private call, each
+  // <entry> as written. forwarding_lists_ is the cache of 14C) d) / 8) G) I): the lists of the private call request
+  // last sent, kept until its final response (and past a 480 "175 call is forwarded", whose forwarding request
+  // appends to them); next_forwarding_lists_ are the lists of the forwarded call about to be placed.
+  struct ForwardingLists {
+    std::vector<std::string> immediate, other;
+  };
+  ForwardingLists forwarding_lists_;
+  std::optional<ForwardingLists> next_forwarding_lists_;
+  // TS 24.379 clause 11.1.1.2.1.1 and clause 11.1.1.2.2.1 (480 "175 call is forwarded" 1), 2)): the waits for a
+  // forwarding request, by the user whose forwarded call waits (each its own number; a forwarding request ends the
+  // wait of its <forwarded-by-mcptt-id>, or every wait without one), and the <forwarded-by-mcptt-id> of the forwarding
+  // request received during the private call last placed (a request that comes before the 480, clause 11.1.9.2.1 2),
+  // has no order with it).
+  std::map<std::string, unsigned> forwarding_waits_;
+  std::string forwarding_request_by_;
+  unsigned forwarding_wait_ = 0;
   bool replacing_call_ = false;
   // RFC 3891 (TS 24.379 clauses 6.3.2.2.5.3 step 1 and 6.3.2.2.6.3 step 1): the dialog of an incoming call whose
   // Replaces names the pre-established session; once it is confirmed the session is ended with a BYE.
@@ -721,7 +835,10 @@ class Client {
   bool mcdata_profile_loaded_ = false;
 
   void require_profile(std::initializer_list<const char *> actions) const;
+
+  bool failure_restricted() const;
   void require_mcdata_profile(std::initializer_list<const char *> actions) const;
+  void require_mcdata_group_priority(bool emergency, const std::string &group) const;
 
   // Ad hoc group emergency alerts (TS 24.379 clause 12.1A.1): the group of this user's own
   // alert, and the alerts received from others by group.
@@ -746,9 +863,20 @@ class Client {
   std::string active_group() const { return call_group_.empty() ? group() : call_group_; }
 
   std::set<std::string> alerts_;
+  // TS 24.379 annex G.5: this client's own emergency alert on the selected group is initiated ("MEA 3"), entered by its
+  // own request only (client_rules::own_alert_after_notice); alerts_ also lists the alerts the server notifies,
+  // whatever their originator, the user's own MCPTT ID included (another client of the user, clause 12.1.3.4).
+  bool own_alert_initiated_ = false;
   std::string alert_pending_;
   // The group of the pending alert request (its <mcptt-request-uri>), whose receipt completes it.
   std::string alert_pending_group_;
+  // TS 24.379 clause 6.2.8.1.16: the priority of this client's REFER over the pre-established session ("emergency":
+  // "MEGC 2: emergency-call-requested", "imminent": "MIGC 2: imminent-peril-call-requested"), until the re-INVITE the
+  // participating function sends for it.
+  std::string pre_refer_priority_;
+  // TS 24.379 annex G.4: this client's emergency group call request granted ("MEGC 3: emergency-call-granted", its 2xx,
+  // clause 6.2.8.1.4 1) c)); until then "MEGC 2: emergency-call-requested", whose release clause 6.2.8.1.17 1) governs.
+  bool emergency_call_granted_ = false;
 
   // TS 24.379 clause 9.2.1.2: the groups monitored besides the selected one ("monitor"), affiliated in the same
   // PUBLISH, with each group's affiliation status from the server (clause 9.2.1.3) and the priority and emergency
@@ -783,6 +911,9 @@ class Client {
   static std::optional<EmergencyLocation> message_location(const SipMessage &message);
 
   EmergencyLocation configured_emergency_location() const;
+  std::string emergency_alert_location_xml() const;
+  static std::optional<std::string> emergency_information_report(const location::Reporter &reporter,
+                                                                 location::Service service);
 
   void update_priority(const McpttInfo &info, std::optional<EmergencyLocation> location = {});
 
@@ -815,7 +946,8 @@ class Client {
   // The private call in progress was offered as an emergency private call (TS 24.379 clause 6.2.8.3.8 applies).
   bool private_emergency_offered_ = false;
 
-  void change_priority(bool emergency, bool enabled, const std::string &other_alert = {}, bool third_party = false);
+  void change_priority(bool emergency, bool enabled, const std::string &other_alert = {}, bool third_party = false,
+                       bool own_alert = false);
 
   void require_priority_right(const std::string &request, const std::string &target) const;
   bool private_alert_authorised(const std::string &target);
@@ -840,6 +972,9 @@ class Client {
   const GroupFloorSettings *call_group_floor_settings() const;
 
   bool calls_allowed_on(const std::string &group);
+  // TS 24.379 clause 12.1.1.1 p1 / TS 24.281 clause 11.2.1.1 p1: an emergency alert to a preconfigured-use-only group
+  // is refused before anything is sent (status and event alert_not_allowed).
+  void require_alerts_allowed_on(const std::string &group, const char *service);
 
   void call_failure(const std::string &reason, const Json &details);
 
@@ -909,7 +1044,8 @@ class Client {
             {"service_routes", status->service_routes}};
   }
 
-  std::pair<std::string, std::string> publish_body(bool affiliation);
+  // withdraw: the affiliation PIDF of the PUBLISH removing the affiliation (Expires 0), with an empty <status>.
+  std::pair<std::string, std::string> publish_body(bool affiliation, bool withdraw = false);
   // TS 24.379 clauses 7.2.2 6) and 7.2.3 4): the poc-settings of this MCPTT client.
   std::string mcptt_poc_settings() const;
 
@@ -927,7 +1063,10 @@ class Client {
     Json settings_result = nullptr;                         // the outcome of the last settings-only PUBLISH (7.2.3)
     std::map<std::string, std::string> extra_subscriptions; // dialog -> "poc-settings", "gdd:<group>" or a user's ID
     std::map<std::string, Affiliation> target_affiliations; // user's ID -> its client and groups last notified
-    Json affiliation_command = nullptr;                     // a negotiated-mode request awaiting the user (9.2.1.5)
+    // user's ID -> client ID -> groups affiliated at that client, last notified (clause 9.2.1.3: "each MCPTT group at
+    // the MCPTT client(s)", one <tuple> per client, clause 9.3.1.2 3))
+    std::map<std::string, std::map<std::string, std::vector<std::string>>> target_client_groups;
+    Json affiliation_command = nullptr;                    // a negotiated-mode request awaiting the user (9.2.1.5)
     std::map<std::string, std::string> gdd_dialogs;         // group -> its dynamic data subscription (9.2.1.6)
     Json gdd = Json::object();                              // group -> dynamic data last notified
     // The remote change of a selected group (TS 24.379 clause 10.1.4.2, TS 24.281 clause 9.2.4.2):
@@ -966,6 +1105,20 @@ class Client {
   void procedures_status(const ServiceProfile &service);
 
   void authorize();
+  // TS 24.379 clauses 7.2.1 and 7.2.2 step 3: the new CSK and its upload for a service authorisation (initial or
+  // renewed) with protection enabled.
+  // outlive_unix: the Expiry time of the CSK a renewal replaces, which the new CSK outlives (KeyClient::make_csk).
+  void new_csk_upload(std::uint64_t outlive_unix = 0);
+  // TS 24.379 clause 7.2.2 step 3: whether the MCPTT service authorisation carries a CSK (media or floor protection,
+  // XML confidentiality or integrity protection).
+  [[nodiscard]] bool mcptt_csk_required() const;
+  // TS 33.180 annex E.6.10 with TS 24.379, TS 24.281 and TS 24.282 clause 7.2.2 step 3: an MCPTT, MCVideo or MCData
+  // CSK the server has not renewed shortly before its Expiry time is replaced by a renewed service authorisation
+  // (core/tokens.cpp).
+  void csk_renewal_tick();
+  // Whether a CSK is due for that renewal now (Unix seconds), and when one that could not be made is tried again.
+  bool csk_renewal_due(const std::optional<keying::KeyMessage> &csk, const KeyClient *keys, std::int64_t now) const;
+  std::int64_t csk_renewal_retry_at_ = 0;
   // TS 24.379 clause 7.2.1: the service authorisation in a REGISTER instead of the PUBLISH of clause 7.2.2, when
   // mcptt.authorise_by_register is set; the SIP core passes it to the server in a third-party REGISTER.
   [[nodiscard]] bool authorise_by_register() const;
@@ -1046,6 +1199,11 @@ class Client {
   // attribute URIs of clause 4.8 encrypted under the CSK (the XPK). The MCData
   // service protects its own messages under the MCData CSK.
   std::optional<keying::KeyMessage> csk_;
+  // TS 24.379 clause 7.2.2 step 3 (TS 24.281 likewise): the CSK that the upload in a renewed service authorisation
+  // replaces, until the server answers it: still accepted for received XML (the server's requests protected before it
+  // held the new CSK can arrive after the upload went out), never used to send. A key download (TS 33.180 clause
+  // 9.2.1.4) puts the CSK it replaces here likewise (csk_key_download).
+  std::optional<keying::KeyMessage> csk_replaced_, mcvideo_csk_replaced_;
   unsigned xml_encrypted_ = 0, xml_decrypted_ = 0, xml_refused_ = 0;
 
   bool xml_protection() const;
@@ -1269,9 +1427,13 @@ private:
   std::string location_alias_; // the functional alias whose change fired a report
   Json location_received_ = Json::array(), location_sent_ = Json::array(), area_notices_received_ = Json::array();
 
-  bool location_emergency() const { return emergency_ || imminent_ || mepp_ == 2 || alerts_.contains(user()); }
+  bool location_emergency() const { return emergency_ || imminent_ || mepp_ == 2 || own_alert_initiated_; }
 
-  void location_signal(location::Event event) { location_.signal(event, monotonic_ms()); }
+  void location_signal(location::Event event) {
+    location_.signal(event, monotonic_ms());
+    // TS 24.545 clause 7.4 <initial-log-on>: the log-on to the MCPTT service counts for the SEAL triggers too.
+    if (event == location::Event::InitialLogOn) seal_reporter_.signal(event, monotonic_ms());
+  }
 
   void send_location_report(location::Report report);
   // The location sent with an implicit floor request (core/location.cpp).
@@ -1283,34 +1445,61 @@ private:
 
   void area_notice(const McpttInfo &info);
 
-  // ---- SEAL location management client, core/seal_location.cpp (TS 24.545 V19.4.0 clauses 6.2.2, 6.2.20) ----
+  // ---- SEAL location management client, core/seal_location.cpp (TS 24.545 V19.4.0 clauses 6.2.2 to 6.2.5, 6.2.20) ----
   // Besides the MCPTT location procedures, the client reports its position to the
   // SEAL location management server over HTTP, as that server configures it: it
-  // reads its configuration (clause 6.2.2.2.1) and reports on the periodic trigger
-  // (clause 6.2.2.2.2). While offline (a test aid standing in for a loss of connectivity)
-  // it stores the positions the trigger produces, and when it is back it sends
-  // them in a history location result report (clause 6.2.20.2).
+  // reads its configuration (clause 6.2.2.2.1) and reports when a trigger of its <triggering-criteria> is met and
+  // the minimum-report-interval timer allows it (clauses 6.2.2.1 and 6.2.2.2.2): periodically, on a change of the
+  // serving NR cell or tracking area, on the distance travelled, on entering or leaving an area and on the
+  // configuration's arrival. It answers the server's on-demand requests (clause 6.2.3.1), stops reporting when the
+  // server cancels its triggers (clause 6.2.5.1) and asks for another user's location (clause 6.2.4.1). While
+  // offline (a test aid standing in for a loss of connectivity) it stores the positions its triggers produce, and
+  // when it is back it sends them in a history location result report (clause 6.2.20.2).
 
   //------------------------------------------------------------------------------
-  // TS 24.545 clauses 6.2.2 and 6.2.20: the state of the SEAL location management client.
+  // The long-poll channel on which the requests of the location management server arrive (TS 24.545 clauses 6.2.3.2
+  // and 6.2.5.2), shared with the thread that polls it.
+  struct SealChannel {
+    std::mutex mutex;
+    std::deque<std::string> received;
+    std::string authorization; // the Authorization header field of the next poll
+    std::atomic<bool> running{true}, offline{false};
+  };
+
+  //------------------------------------------------------------------------------
+  // TS 24.545 clauses 6.2.2 to 6.2.5 and 6.2.20: the state of the SEAL location management client.
   struct SealClient {
     seal::Configuration config;
-    bool started = false, offline = false;
+    bool started = false, offline = false, cancelled = false;
     std::vector<seal::Fix> stored;
-    std::uint64_t next = 0;
-    unsigned sent = 0, history_sent = 0, stored_total = 0;
+    unsigned sent = 0, history_sent = 0, stored_total = 0, answered = 0;
     int last_status = 0;
+    std::vector<std::string> last_triggers; // the trigger IDs of the last report sent
+    Json by_trigger = Json::object();       // trigger ID -> reports that named it
+    Json requested = Json::object();        // user -> the answer to "seal request"
+    std::shared_ptr<SealChannel> channel;
   };
 
   SealClient seal_;
-
-  std::optional<seal::Fix> seal_fix() const;
+  // The triggers of the SEAL configuration, followed with the reporter of the MC location reporting: the trigger
+  // criteria of TS 24.545 clause 7.4 mirror those of TS 24.379 annex F.3.3.
+  location::Reporter seal_reporter_;
 
   void seal_status();
 
   void seal_start();
 
+  void seal_open_channel();
+
+  void seal_close_channel();
+
+  void seal_send(const location::Report &report);
+
+  void seal_demand(const std::string &document, std::uint64_t now);
+
   void seal_tick(std::uint64_t now);
+
+  void seal_request(const std::string &target);
 
   void seal_online();
 
@@ -1352,6 +1541,7 @@ private:
                             std::function<void(const SipResponse &)> done);
 
   void mcdata_send_location_report(location::Report report);
+  location::Report mcdata_location_answer(const std::string &request_id, std::uint64_t now);
 
   std::optional<SipResponse> mcdata_location_incoming(const SipMessage &message);
 
@@ -1408,8 +1598,10 @@ private:
   // Take an accepted private or first-to-answer call as this client's call (TS 24.379 clause 11.1.1.2.1.2).
   void adopt_incoming_private(const SipMessage &message, const McpttInfo &info,
                               const std::optional<keying::KeyMessage> &key, bool first_to_answer);
-  // Name this dialog in the answer to a call announcing a transfer (TS 24.379 clause 6.2.3.2.1).
-  void name_transfer_dialog(SipResponse &response, const SipMessage &message, const McpttInfo &info);
+  // Name this dialog in the answer to a call (or [reinvite]: a re-INVITE, clause 11.1.1.2.1.3 5A)) announcing a
+  // transfer (TS 24.379 clause 6.2.3.2.1).
+  void name_transfer_dialog(SipResponse &response, const SipMessage &message, const McpttInfo &info,
+                            bool reinvite = false);
 
   SipResponse incoming_ambient(const SipMessage &message, const McpttInfo &info);
 
@@ -1430,6 +1622,8 @@ private:
 
   void alias_status_command(const std::string &action, const std::vector<std::string> &arguments);
   SipResponse alias_status_notify(const SipMessage &message);
+  void alias_users_command(const std::string &action, const std::vector<std::string> &arguments);
+  SipResponse alias_users_notify(const SipMessage &message);
 
   void send_service_message(const std::string &target, McpttInfo info,
                             std::function<void(const SipResponse &)> done = {});
@@ -1440,12 +1634,43 @@ private:
 
   // Remotely initiated group call request at the target client (TS 24.379 clause 10.1.5.2.2).
   void remote_group_call_request(const McpttInfo &info, const std::string &from);
+  // The group call of a remotely initiated group call request placed (or placed again, clause 10.1.1.2.1.1 p5 4)).
+  void place_remote_group_call();
+  // TS 24.379 clause 10.1.1.2.1.1 p5: the INVITE of a remotely initiated group call refused 403 "120 user is not
+  // affiliated to this group": 1) the affiliation of clause 9.2.1.2, 2) its failure, 3) the NOTIFY that decides
+  // whether 4) the session is initiated again. remote_call_affiliation_: the group and the PUBLISH's <p-id> it waits
+  // for (none: nothing pending).
+  void remote_call_affiliate(const std::string &group);
+  void remote_call_affiliation_outcome(const std::string &publication_id, bool published, bool group_affiliated);
+  struct RemoteCallAffiliation {
+    std::string group, p_id;
+  };
+  std::optional<RemoteCallAffiliation> remote_call_affiliation_;
+  // How long the NOTIFY of 3) is waited for (the clause sets no time; 64*T1, RFC 3261 Timer F).
+  static constexpr std::uint64_t remote_call_affiliation_wait_ms = 32000;
   // Remotely initiated, transfer or forwarding private call request at the target (TS 24.379 clause 11.1.7.2.2).
   void private_call_service_request(const McpttInfo &info, const std::string &type, const std::string &from);
+  // The forwarding lists of a forwarded call written into its MCPTT-Info <anyExt> (TS 24.379 clause 11.1.1.2.1.1 14C)
+  // e) ii) C), D)).
+  static void add_forwarding_lists(std::vector<BodyPart> &parts, const ForwardingLists &lists);
+  // TS 24.379 clause 11.1.1.2.1.1 (on-demand) and clause 11.1.1.2.2.1 (REFER over the pre-established session), the
+  // 480 "175 call is forwarded" to a private call to target: wait for the forwarding request (1)), and without one
+  // the forwarding private call response "fail" (2) to 4)).
+  void await_forwarding_request(const std::string &target);
+  // TS 24.379 clause 11.1.5.2.3: the 200 (OK) to the call from the user asked to call back is sent.
+  void callback_call_answered();
   // Response to this client's own private call service request (TS 24.379 clause 11.1.8.2.1).
   void service_response_received(const McpttInfo &info, const std::string &type);
 
   void announced_transfer(const std::string &target, const std::string &action);
+  // TS 24.379 clause 11.1.8.2.3 step 3: the transfer announced by re-INVITE to the held user.
+  void announce_to_held();
+  // The current and the held call change places; replaces is the new current call's target dialog.
+  void swap_held_call(std::string replaces, const std::string &state);
+
+  // Ends the current call of a transfer (BYE, or REFER "BYE" over the pre-established session), and its held call.
+  void end_transfer_call();
+  void end_held_call(const CallSnapshot &held);
 
   void resume_held();
 
@@ -1464,6 +1689,8 @@ private:
   void private_call_response(const std::string &target, const SipResponse &response);
   // 2xx to a private call request: announced transfer, call-back and emergency state.
   void private_call_answered(const std::string &target, const SipResponse &response);
+  // TS 24.379 clause 11.1.8.2.3 step 2 b): the target's <replaces-header-value> in the 2xx to the announcing call.
+  void announced_target_answered(const std::string &target, const SipResponse &response);
   // 300 for a functional alias: call the selected MCPTT ID.
   void private_call_alias_redirect(const SipResponse &response);
   // 488 with a KMS Redirect Response (TS 33.180 clause 5.2.8.2.5): key the PCK again.
@@ -1486,9 +1713,10 @@ private:
 
   std::string mcvideo_service_uri() const { return cfg_.at("mcvideo").at("service_uri"); }
 
-  // The selected group: the configured one until a remote change of the selected
-  // group (TS 24.281 clause 9.2.4.2.2) replaces it.
+  // The selected group: the configured one until the user selects another (mcvideo-group, mcvideo_select_group) or a
+  // remote change of the selected group (TS 24.281 clause 9.2.4.2.2) replaces it.
   std::string mcvideo_selected_group_;
+  void mcvideo_select_group(const std::string &group, bool affiliate);
 
   std::string mcvideo_group() const;
 
@@ -1535,6 +1763,15 @@ private:
   std::string mcvideo_key_group_of(const std::string &group) const;
   bool mcvideo_use_group_key(const std::string &group);
   void mcvideo_update_key_subscriptions();
+  // TS 24.281 clauses 22.2.2.1.1 (2xx step 3) and 22.2.2.1.2 step 8 with TS 33.180 clause 5.7: the preconfigured
+  // groups whose security related information keys end-to-end protected MCVideo ad hoc group calls: the configured
+  // ones (mcvideo.adhoc_security_groups, else mcptt.adhoc_security_groups) and those a <preconfigured-group-id>
+  // named; their GMKs are subscribed to (mcvideo_update_key_subscriptions).
+  std::set<std::string> mcvideo_adhoc_security_groups_;
+  std::vector<std::string> mcvideo_configured_adhoc_security_groups() const;
+  bool mcvideo_use_adhoc_security(const std::string &preconfigured);
+  // The group whose GMK keys the call in progress (or, without one, the selected group's).
+  std::string mcvideo_call_key_group() const;
   void mcvideo_refresh_extra_key_subscription(const std::string &dialog);
   bool mcvideo_key_dialog(const std::string &dialog) const;
   // A group call asked for before its group's GMK is held (a chat group joined with implicit affiliation, a new
@@ -1565,9 +1802,10 @@ private:
 
   void mcvideo_result(const std::string &action, const SipResponse &response);
 
-  void mcvideo_authorize(const std::string &token = {});
+  void mcvideo_authorize(const std::string &token = {}, std::uint64_t csk_outlive_unix = 0);
 
-  void mcvideo_subscribe();
+  // granted: told whether the subscription was granted (TS 24.281 clause 9.2.4.2.2 step 1 b), group_selection.cpp).
+  void mcvideo_subscribe(std::function<void(bool)> granted = {});
 
   SipResponse mcvideo_affiliation_notify(const SipMessage &message);
 
@@ -1630,6 +1868,8 @@ private:
     // <release-reason> in a BYE.
     std::string ambient_type, ambient_role, release_reason;
     bool may_release = true;
+    // TS 24.281 clause 15.2.1.2 step 8: the ambient viewing INVITE carried Alert-Info "<file:///dev/null>".
+    bool null_alert = false;
     unsigned generation = 0;                   // matches a late INVITE response to this call
     std::string priority = "normal";           // emergency, imminent or normal, as the server last said (clause 4.6)
     // TS 24.281 clauses 6.2.8.3.2 to 6.2.8.3.7: the MCVideo private emergency alert state of a private call ("MVPEA 1:
@@ -1650,6 +1890,9 @@ private:
     MediaDescription local;
     std::optional<MediaDescription> remote;
     std::unique_ptr<UdpSocket> audio, video, control;
+    // The call is over the MCVideo pre-established session (mcvideo/pre_established.cpp): its dialog is a local
+    // identifier ("mcvideo-pre-call-..."), its media are the session's, and its end gives them back to the session.
+    bool over_pre = false;
     // Transmission control that arrives before the SDP answer: with a participating
     // server in the path, the grant of an implicit request (TS 24.581 clause 6.4) can
     // overtake the 200 (OK) the SIP core carries. Held until the answer names its source.
@@ -1687,6 +1930,8 @@ private:
     std::unique_ptr<video::Decoder> decoder, reference;
     video::Depacketizer depacketizer;
     unsigned sent = 0, received = 0, undecoded = 0, revocations = 0;
+    // RTP video discarded outside 'U: has permission to receive' (TS 24.581 clauses 6.2.5.1, 6.2.5.5.5 step 4).
+    unsigned rtp_discarded = 0;
     std::optional<unsigned> queue_position; // from Queue Position Info (TS 24.581 clause 9.2.12)
     unsigned queue_cancellations = 0;       // queued requests the server cancelled (TS 24.581 clause 6.2.4.9.6)
     // TS 24.581 clauses 11.1.1 and 11.2.1: the transmission participant's timers T100 to T104 and counters C100 to
@@ -1727,7 +1972,7 @@ private:
   unsigned live_receive_dropped_ = 0;
   // The dialogs of MCVideo calls this client ended (mcvideo_end_call) before the SIP stack reported their end: they
   // stay the MCVideo service's until it does, so that a late state (the CONFIRMED of an answer refused in its media
-  // callback, which PJSIP reports before the ACK is sent) or media of theirs never reaches the MCPTT call.
+  // callback) or media of theirs never reaches the MCPTT call.
   std::set<std::string> mcvideo_closing_;
 
   // A state or the media of an MCVideo dialog in mcvideo_closing_ is consumed; its DISCONNECTED ends the entry.
@@ -1757,6 +2002,51 @@ private:
     }
   };
 
+  // ---- MCVideo pre-established session (mcvideo/pre_established.cpp; decision D3 of the TS 24.281 step 6) ----
+  // TS 24.281 defines the calls over a pre-established session (clauses 6.2.5.2, 15.2.2, 22.2.x.2) but not the session
+  // itself (clause 22.2.2.2 Editor's Note) nor its media plane call control (clauses 15.2.2.1 and 15.2.2.5 Editor's
+  // Notes, TS 24.581 has none): the session is set up as TS 24.379 clause 8.2.1 does it, with the MCVideo ICSI and the
+  // MCVideo media of TS 24.281 clause 6.2.1, on ports of its own (mcvideo.pre_established.media; by default the call
+  // ports + 10), so that on-demand calls go on beside it. A call over it takes its sockets and negotiated media (the
+  // MCVideo call in mcvideo_call_, McvideoCall::over_pre) and gives them back at its end. The call is established when
+  // the final 2xx to its REFER comes (the participating function answers the REFER once the controlling function has
+  // answered the call, TS 24.281 clause 22.3.2.2.1 2xx steps; the Contact of that 2xx is the MCVideo session identity,
+  // as the 2xx of an on-demand call's INVITE gives it) and ends on the 2xx to the REFER "BYE" of clause 6.2.5.2 or on
+  // a SIP INFO with a <release-reason> in the session's dialog (clause 15.2.2.4).
+  struct McvideoPreSession {
+    std::string dialog, uri, state = "establishing"; // "establishing", "established", "releasing"
+    MediaDescription local;
+    std::optional<MediaDescription> remote;
+    std::unique_ptr<UdpSocket> audio, video, control; // none while a call holds them
+    std::string replaced_by; // the dialog of an INVITE with Replaces naming the session (TS 24.281 6.2.3.1.1 9))
+  };
+  std::unique_ptr<McvideoPreSession> mcvideo_pre_;
+  [[nodiscard]] Json mcvideo_pre_ports() const;
+  [[nodiscard]] std::string mcvideo_pre_target() const;
+  // "mcvideo-pre-establish" / "mcvideo-pre-release".
+  void mcvideo_pre_establish();
+  void mcvideo_pre_release();
+  [[nodiscard]] bool mcvideo_pre_usable() const;
+  bool mcvideo_pre_state(std::string_view dialog, SipCallState state);
+  bool mcvideo_pre_media(std::string_view dialog, const MediaDescription &media);
+  // A request in the session's dialog (TS 24.281 clauses 15.2.2.4, 22.2.2.2.1 re-INVITE, 22.2.2.2.2); none when not.
+  std::optional<SipResponse> mcvideo_pre_request(const SipMessage &message);
+  // The new call in mcvideo_call_ takes the session's media (its sockets, local and remote media).
+  void mcvideo_pre_take_media(McvideoCall &call);
+  void mcvideo_pre_return_media(McvideoCall &call);
+  // TS 24.281 clause 15.2.2.1: an ambient viewing call over the session; clauses 22.2.2.2.1 and 22.2.5.2.1: an ad hoc
+  // group call over it (from a list, criteria, or rejoined by its session identity).
+  void mcvideo_pre_ambient_call(const std::string &target, const std::string &type);
+  void mcvideo_pre_adhoc_refer(const std::vector<std::string> &targets, const std::string &criteria,
+                               const McpttInfo &info, const std::vector<SipHeader> &priority_headers,
+                               const std::string &rejoin_uri);
+  void mcvideo_pre_refer_answered(unsigned generation, const SipResponse &response);
+  // TS 24.281 clause 6.2.5.2 (release; clause 15.2.2.3 for an ambient viewing call; clause 22.2.3.2.1 with the Reason
+  // for the release of an ad hoc group session for all) and clause 22.2.4.2.1 (leave): the REFER "BYE".
+  void mcvideo_pre_release_call(const std::string &reason, bool release_for_all);
+  void mcvideo_pre_status();
+  std::vector<SipHeader> mcvideo_pre_refer_headers(std::vector<SipHeader> headers) const;
+
   Json mcvideo_last_call_;
   // Conference subscriptions of ended calls: their final NOTIFY is still answered 200.
   std::set<std::string> mcvideo_retired_subscriptions_;
@@ -1774,11 +2064,15 @@ private:
   // The Call-ID of this client's current registration (its REGISTER's, from the 200 (OK)): a reginfo <contact> with
   // another callid (RFC 3680 section 5.1) is not "belonging to this UE" (TS 24.229 clause 5.1.1.7).
   std::string registration_call_id_;
+  // The CSeq of that REGISTER: a reginfo <contact> of this client's binding with a lower cseq describes an earlier
+  // registration of it (client_rules::stale_reg_contact).
+  std::uint64_t registration_cseq_ = 0;
   // Emergency alerts (TS 24.281 clause 11.2): this user's, and those received by origin.
   bool mcvideo_alerting_ = false;
   Json mcvideo_alerts_ = Json::object(), mcvideo_alert_result_;
-  // The MCVideo emergency alert state of an alert sent with an emergency group call (TS 24.281 annex G.5): 1 "MVEA 1:
-  // no-alert", 2 "MVEA 2: emergency-alert-confirm-pending", 3 "MVEA 3: emergency-alert-initiated".
+  // The MCVideo emergency alert state (TS 24.281 annex G.5) of this user's emergency alert, sent with an emergency
+  // group call or alone (clause 11.2.1): 1 "MVEA 1: no-alert", 2 "MVEA 2: emergency-alert-confirm-pending", 3 "MVEA 3:
+  // emergency-alert-initiated", 4 "MVEA 4: Emergency-alert-cancel-pending"; mcvideo_alerting_ is true in 3 and 4.
   int mcvideo_group_alert_state_ = 1;
   // The generation of the emergency group call whose INVITE carried that alert: its final response sets the state
   // even when the failed INVITE's dialog has ended the call first (SipCallState::disconnected comes first).
@@ -1821,19 +2115,69 @@ private:
   // after the final response to a re-INVITE of the private call.
   void mcvideo_private_alert_answer(const SipResponse &response, bool upgrade, bool alert_requested, bool third_party);
 
-  void mcvideo_alert(bool enabled);
+  // TS 24.281 clauses 11.2.1.1 and 11.2.1.2: the user's emergency alert or its cancellation; a cancellation of another
+  // user's alert ([originated_by]), on [group] (the selected group when empty), with the group's in-progress emergency
+  // state ([cancel_emergency]).
+  void mcvideo_alert(bool enabled, const std::string &originated_by = {}, const std::string &group = {},
+                     bool cancel_emergency = false);
+  // The <originated-by> of the last emergency alert (cancellation) MESSAGE sent (empty: none, this user's own alert).
+  std::string mcvideo_alert_sent_originated_by_;
 
   // TS 24.281 clause 9.2.5.2 (annex G.7): the MCVideo imminent peril group state of each group with one known
-  // ("MVIG 1: no-imminent-peril", "MVIG 2: in-progress", "MVIG 3: cancel-pending"), from the imminent peril indications
-  // received and this user's cancellations.
+  // ("MVIG 1: no-imminent-peril", "MVIG 2: in-progress", "MVIG 3: cancel-pending", "MVIG 4: confirm-pending"), from the
+  // imminent peril indications received and this user's requests and cancellations.
   Json mcvideo_imminent_groups_ = Json::object();
   void mcvideo_set_imminent_state(const std::string &group, int state);
+  // TS 24.281 annex G.3, G.4 and G.8: per MCVideo group, the MCVideo emergency group state (MVEG, "MVEG 1:
+  // no-emergency" to "MVEG 4: confirm-pending"), the MCVideo emergency group call state (MVEGC 1 to 3) and the MCVideo
+  // imminent peril group call state (MVIGC 1 to 3), in the status document (mcvideo_emergency_groups,
+  // mcvideo_emergency_group_calls, mcvideo_imminent_group_calls); a group without an entry is in the initial state 1.
+  // The MCVideo imminent peril group state (annex G.7, MVIG 1 to 4) is mcvideo_imminent_groups_ above.
+  enum class McvideoGroupState { mveg, mvegc, mvig, mvigc };
+  Json mcvideo_emergency_groups_ = Json::object(), mcvideo_emergency_group_calls_ = Json::object(),
+       mcvideo_imminent_group_calls_ = Json::object();
+  int mcvideo_group_state(McvideoGroupState which, const std::string &group) const;
+  void mcvideo_set_group_state(McvideoGroupState which, const std::string &group, int state);
+  // TS 24.281 annex G.10 and G.11: the MCVideo emergency private priority state (MVEPP 1 to 4) and the MCVideo
+  // emergency private call state (MVEPC 1 to 3) of the current (or last) private call, in the status document
+  // (mcvideo_private_priority_state, mcvideo_private_call_state); a new private call starts in state 1.
+  int mcvideo_mvepp_ = 1, mcvideo_mvepc_ = 1;
+  void mcvideo_set_private_priority_state(int state);
+  void mcvideo_set_private_call_state(int state);
+  // The group or private call request whose final response is outstanding (clauses 6.2.8.1.4, 6.2.8.1.5, 6.2.8.3.4,
+  // 6.2.8.3.5): its generation and its group (empty: a private call); the call may have ended before the response.
+  unsigned mcvideo_priority_generation_ = 0;
+  std::string mcvideo_priority_group_;
+  // TS 24.281 clauses 6.2.8.1.4 / 6.2.8.1.5 (from clauses 9.2.1.2.1.1, 9.2.1.2.1.3, 9.2.2.2.1.1, 9.2.2.2.1.4): the
+  // final response to a request for a group call on [group] while its MVEGC or MVIGC is requested or granted.
+  void mcvideo_group_priority_answer(const std::string &group, const SipResponse &response);
+  // TS 24.281 clauses 6.2.8.3.4 / 6.2.8.3.5 (from clauses 10.2.2.2.1, 10.2.2.2.5): the final response to a request for
+  // an MCVideo emergency private call.
+  void mcvideo_private_priority_answer(const SipResponse &response);
+  // TS 24.281 clauses 9.2.1.2.1.2, 9.2.1.2.1.6, 9.2.2.2.1.2, 9.2.2.2.1.6 (group) and 10.2.2.2.2, 10.2.2.2.3 (private
+  // call): the priority states set by the indications of a received INVITE or re-INVITE of the MCVideo call.
+  void mcvideo_invited_priority(const McpttInfo &info);
+  // TS 24.281 clause 6.2.8.1.13: a SIP INFO request in the dialog of a priority group call.
+  void mcvideo_group_priority_info(const McpttInfo &info);
+  // TS 24.281 clauses 6.2.8.1.17 and 6.2.8.1.18: the user releases a priority group or private call in progress or
+  // being established.
+  void mcvideo_priority_released();
+  // The call's priority (emergency, imminent peril or normal) as a received request indicates it (the Transmission
+  // Indicator, TS 24.581), without the state changes of mcvideo_invited_priority.
+  void mcvideo_note_call_priority(const McpttInfo &info);
+  // TS 24.281 clauses 11.2.1.2 (the <alert-ind-rcvd> receipt of this client's emergency alert or its cancellation)
+  // and 11.2.1.3 (an emergency notification about a group): the MCVideo emergency alert state and the group states.
+  void mcvideo_alert_notification(const McpttInfo &info);
+  // The MCVideo emergency alert state before an in-progress emergency group state cancellation (TS 24.281 clauses
+  // 9.2.1.2.1.4 and 9.2.2.2.1.3, 4xx step 3: it reverts to it).
+  int mcvideo_group_alert_before_ = 1;
   // TS 24.281 annex G.14, G.15, G.17 and G.18: per ad hoc group this client takes part in, the MCVideo emergency
   // adhoc group state (MVEAG), imminent peril adhoc group state (MVIAG) and the call states MVEAGC and MVIAGC, set by
   // clause 22.2.2.1.2 steps 4 and 5 (and clauses 6.2.8.1.24, 6.2.8.1.25 for an ongoing call and its release).
   Json mcvideo_adhoc_groups_ = Json::object();
   void mcvideo_adhoc_priority(const McpttInfo &info);
   void mcvideo_adhoc_released(const std::string &group);
+  Json &mcvideo_adhoc_states(const std::string &group);
   // TS 24.281 clause 22.2.7.1: the notifications of ad hoc group call redirection received (shown to the user).
   Json mcvideo_adhoc_redirections_ = Json::array();
   // TS 24.281 clause 9.2.5.2.1: cancel the in-progress imminent peril state of a group without an ongoing call
@@ -1846,7 +2190,9 @@ private:
 
   void mcvideo_invite_answered(unsigned generation, const SipResponse &response);
 
-  McvideoCall new_mcvideo_call();
+  // ports: the "audio_port", "video_port" and "control_port" to bind; mcvideo.media when none (the pre-established
+  // session's own: mcvideo_pre_ports).
+  McvideoCall new_mcvideo_call(const Json *ports = nullptr);
   // TS 24.581 clauses 14.2.4 and 14.5: the SDP offer of the call's initial INVITE (call.local with "mc_granted" when a
   // grant in the 200 (OK) is acceptable); sets call.offered_granted.
   MediaDescription mcvideo_initial_offer(McvideoCall &call) const;
@@ -1888,8 +2234,57 @@ private:
   // criterion and area; none before the first position), and the aliases activated by a location criterion.
   std::vector<McvideoProfile::FunctionalAlias> mcvideo_alias_rules_;
   std::map<std::string, bool> mcvideo_alias_area_inside_;
+
+  // MCPTT location rules (mcptt/location_rules.cpp): TS 24.379 clause 9A.2.1.4 (functional aliases), clause 9.2.1.7.2
+  // (the user profile's affiliation rules) and clause 9.2.1.7.3 (the group documents' geographic areas). Where the
+  // client was in each rule's areas at the last position (none before the first), the last position, the areas of
+  // the group documents read, the groups left for being outside their mandatory area, and those a rule affiliated.
+  McpttProfileRules mcptt_location_rules_;
+  std::map<std::string, bool> mcptt_rule_area_inside_;
+  std::optional<location::Point> mcptt_last_position_;
+  std::map<std::string, GroupGeographicAreas> group_areas_;
+  std::set<std::string> area_left_groups_, rule_affiliated_groups_;
+  // TS 24.379 clause 9A.2.1.2 (third paragraph): the functional aliases a location area trigger activated (clause
+  // 9A.2.1.4), whose manual deactivation <manual-deactivation-not-allowed-if-location-criteria-met> may lock.
+  std::set<std::string> mcptt_aliases_by_location_;
+  void check_manual_alias_deactivation(const std::vector<std::string> &aliases);
+  void take_profile_rules(const std::string &profile);
+  bool rule_area_crossed(const std::string &key, const std::vector<location::Area> &areas, bool entry, double lat,
+                         double lon);
+  void mcptt_location_rules(const location::Point &position);
+  bool rule_aliases_met(const McpttAffiliationRule &rule) const;
+  void affiliation_rules_aliases_changed(const std::set<std::string> &before);
+  void apply_affiliation_rules(const std::map<std::string, std::pair<bool, bool>> &fulfilled, const char *trigger);
+  void note_group_areas(const std::string &group, const std::string &document);
+  bool affiliation_allowed_here(const std::string &group) const;
+  void mcptt_group_areas();
+  void check_manual_deaffiliation(const std::vector<std::string> &groups) const;
   std::set<std::string> mcvideo_aliases_by_location_;
   void mcvideo_alias_location(const location::Point &position);
+
+  // MCVideo rules based affiliation (mcvideo/location_rules.cpp): TS 24.281 clause 8.2.1.7.2 (the user profile's
+  // affiliation rules, evaluated on a functional alias change, clause 20.2.1.3, and on the position for their location
+  // criteria), clause 8.2.1.7.3 (the group documents' geographic areas) and clause 8.2.1.2 (the manual de-affiliation
+  // lock). Where the client was in each rule's areas at the last position (none before the first), the last position,
+  // the areas of the MCVideo group documents read, the groups left for being outside their mandatory area, and those a
+  // rule affiliated.
+  McpttProfileRules mcvideo_location_rules_;
+  std::map<std::string, bool> mcvideo_rule_area_inside_;
+  std::optional<location::Point> mcvideo_last_position_;
+  std::map<std::string, GroupGeographicAreas> mcvideo_group_areas_;
+  std::set<std::string> mcvideo_area_left_groups_, mcvideo_rule_affiliated_groups_;
+  void take_mcvideo_profile_rules(const std::string &profile);
+  bool mcvideo_rule_area_crossed(const std::string &key, const std::vector<location::Area> &areas, bool entry,
+                                 double lat, double lon);
+  void mcvideo_location_rules(const location::Point &position);
+  bool mcvideo_rule_aliases_met(const McpttAffiliationRule &rule) const;
+  void mcvideo_rules_aliases_changed(const std::set<std::string> &before);
+  void mcvideo_aliases_changed(const std::set<std::string> &before);
+  void mcvideo_apply_affiliation_rules(const std::map<std::string, std::pair<bool, bool>> &fulfilled,
+                                       const char *trigger);
+  bool mcvideo_affiliation_allowed_here(const std::string &group) const;
+  void mcvideo_group_areas();
+  void mcvideo_check_manual_deaffiliation(const std::vector<std::string> &groups);
 
   // TS 24.281 clause 20.2.1.3: status determination subscriptions, by dialog: the alias followed, or
   // empty for this user's own aliases. mcvideo_alias_users holds, per alias, the users
@@ -1929,6 +2324,8 @@ private:
   std::string mcvideo_location_request_;
 
   bool mcvideo_location_emergency() const;
+  bool mcvideo_emergency_alert_location_available() const;
+  std::string mcvideo_emergency_alert_location_xml() const;
 
   void mcvideo_send_location_report(location::Report report);
 
@@ -1959,6 +2356,12 @@ private:
   void selection_answer(const ServiceProfile &service, bool success);
 
   bool selection_affiliate(const ServiceProfile &service, const std::string &group);
+
+  void selection_publish(const ServiceProfile &service, const std::string &group);
+
+  bool selection_subscribed(const ServiceProfile &service) const;
+
+  void selection_subscribe(const ServiceProfile &service, const std::string &group);
 
   bool selection_apply(const ServiceProfile &service, const std::string &group);
 
@@ -1991,6 +2394,11 @@ private:
                           const std::string &priority = {}, const std::string &rejoin_uri = {});
 
   void mcvideo_ambient_call(const std::string &target, const std::string &type);
+  // TS 24.281 clauses 15.2.1.1 p6 3), 15.2.1.2 8), 15.2.1.3 p3 2) and 15.2.1.4 p2 2): whether the MCVideo call is an
+  // ambient viewing call this user gets no indication of (the viewed-to user, or an INVITE with Alert-Info
+  // "<file:///dev/null>"); its call events are then reported as "mcvideo_ambient_<kind>", not as user indications.
+  bool mcvideo_ambient_hidden() const;
+  void mcvideo_call_event(std::string_view kind, const Json &detail = Json::object());
 
   static bool ambient_release_capability(const std::vector<SipHeader> &headers);
 
@@ -2127,6 +2535,17 @@ private:
   std::optional<keying::KeyMessage> mcdata_csk_;
   std::string mcdata_csk_upload_;
   bool mcdata_csk_accepted_ = false;
+  // TS 24.282 clause 7.2.2 step 3: the MCData CSK that the upload in a renewed service authorisation (or a key
+  // download) replaces: still accepted for what is received (the server's requests protected under it before it held
+  // the new CSK can arrive after the upload went out), within its Expiry time, never used to send; until the server
+  // answers and, after a 200 (OK), until mcdata_csk_replaced_until_ (Unix seconds; 0: no answer yet;
+  // client_rules::replaced_csk_accepted).
+  std::optional<keying::KeyMessage> mcdata_csk_replaced_;
+  std::int64_t mcdata_csk_replaced_until_ = 0;
+  // The replaced MCData CSK while it is accepted, if id is its CSK-ID (nullptr otherwise).
+  const keying::KeyMessage *mcdata_replaced_csk(std::optional<std::uint32_t> id) const;
+  // The MCData CSK or the replaced one, by its CSK-ID, for received content (nullptr: neither).
+  const keying::KeyMessage *mcdata_receiving_csk(std::uint32_t id) const;
   unsigned mcdata_signalling_sealed_ = 0, mcdata_signalling_opened_ = 0, mcdata_signalling_refused_ = 0;
 
   const keying::KeyMessage *mcdata_signalling_key() const;
@@ -2184,15 +2603,32 @@ private:
   // media plane request to send again with it, and the responses taken so far.
   std::map<std::string, std::string> mcdata_profile_kms_;
   std::string mcdata_alert_entry_info_, mcdata_alert_entry_uri_; // <GroupEmergencyAlert> (TS 24.282 6.2.8.1.6)
+  // <MCDataGroupInitiation> entries of <MCData-group-call> (TS 24.282 6.2.8.1.8 1)a), 1)b)): emergency, imminent peril
+  std::string mcdata_emergency_entry_info_, mcdata_emergency_entry_uri_;
+  std::string mcdata_imminent_entry_info_, mcdata_imminent_entry_uri_;
+  // <One-To-One-EmergencyAlert> entry (TS 24.282 6.2.8.3.1.3 2)) and the MCData private emergency alert state
+  // (annex G.4: MDPEA 1 no-alert, 2 confirm-pending, 3 initiated, 4 cancel-pending)
+  std::string mcdata_private_alert_entry_info_, mcdata_private_alert_entry_uri_;
+  int mdpea_ = 1;
+  bool mcdata_private_alert_authorised(const std::string &target) const;
+  bool mcdata_private_alert_cancel_authorised() const;
   std::pair<std::string, std::string> mcdata_redirect_kms_;
   std::function<void()> mcdata_media_retry_;
   unsigned mcdata_krr_count_ = 0;
+  // The target of the one-to-one media plane request in flight whose I_MESSAGE a KMS Redirect Response answers: kept
+  // apart from mcdata_media_peer_, which the end of the dialog clears before the 488 reaches its handler.
+  std::string mcdata_krr_peer_;
   std::pair<std::string, std::string> mcdata_target_kms(const std::string &target) const;
   // TS 24.282 clause 11.1 2), 5), 10), 9.2.2.2.1 3)a), 9.2.3.2.3, 9.2.4.2.3 8)a1): a group SDS the group document
   // does not allow is refused before anything is sent.
   void mcdata_group_sds_allowed(const std::string &group, std::size_t size, bool media_plane, bool session);
   void mcdata_group_fd_allowed(const std::string &group, std::uint64_t size);
   void mcdata_alert_authorised(const std::string &group);
+  // TS 24.282 clause 6.2.8.1.6 (with 6.2.8.1.3 p5 2), 3)): may this user cancel its own emergency alert? False, with the
+  // user told (status mcdata_alert_cancel_not_authorised and an event), when the profile does not allow it.
+  bool mcdata_alert_cancel_authorised();
+  // TS 24.282 clause 24.2.2.1.1 p1: the MCData service configuration allows ad hoc group data communications.
+  void mcdata_require_adhoc_service();
   void mcdata_regroup_command(std::istringstream &words);
   std::string mcdata_media_current_sdp() const;
   void mcdata_conference_subscribe(bool fetch);
@@ -2212,6 +2648,10 @@ private:
   // (<on-network-regrouped>), whose GMK is subscribed to (TS 33.180 clause 5.7), and the constituent group named in
   // <associated-group-id> for an SDS to a temporary group.
   std::set<std::string> mcdata_temporary_groups_;
+  // TS 24.481 clause 6.3.14.3: the temporary MCPTT group each group document names in <on-network-regrouped>
+  // (constituent -> temporary group ID); its GMK keys the constituent's calls (call_key_group_of, TS 24.380 clause
+  // 13.3.3 item 2. A)) and is subscribed to (update_key_subscriptions).
+  std::map<std::string, std::string> mcptt_temporary_of_;
   // TS 24.282 clause 23: the regroups using a preconfigured group this client knows (temporary group identity ->
   // {preconfigured, groups, users}) and the result of its last regroup request
   Json mcdata_regroups_ = Json::object(), mcdata_regroup_result_ = nullptr;
@@ -2282,7 +2722,7 @@ private:
   void mcdata_request(const std::string &event_name, std::vector<BodyPart> parts, std::vector<SipHeader> headers,
                       std::function<void(const SipResponse &)> done, const std::string &method = "PUBLISH");
 
-  void mcdata_authorize();
+  void mcdata_authorize(std::uint64_t csk_outlive_unix = 0);
 
   std::string mcdata_status_subscribe(const std::string &target, bool fetch);
 
@@ -2358,16 +2798,39 @@ private:
 
   void mcdata_send_enhanced_status(const std::string &group, const std::string &id, bool force = false,
                                    mcdata::DispositionRequest disposition = mcdata::DispositionRequest::None);
+  // TS 24.282 clause 9.2.3.2.3 with TS 24.582 clauses 6.1.1.2.2 and 6.1.1.2.3: a standalone SDS over the media plane
+  // with what an SDS request carries (any payload content type, Application ID, Extended application ID, metadata,
+  // conversation and InReplyTo); group: request.type "group-sds".
+  void mcdata_send_media_sds(const SdsRequest &request);
+  // TS 24.282 clause 9.2.1.1 p2/2): a one-to-one or group standalone SDS over the signalling control plane (2)a)), or
+  // over the media plane when its payload is larger than <max-payload-size-sds-cplane-bytes> (2)b)).
+  void mcdata_send_sds_on_plane(const SdsRequest &request);
 
   std::vector<std::string> mcdata_adhoc_target(const std::string &spec, mcdata::Info &info) const;
 
   void mcdata_adhoc_answered(const SipResponse &response);
 
+  // TS 24.282 clauses 24.1, 24.2.2.1.1, 24.2.2.1.2 and 24.2.7.2 with TS 33.180 clause 8.4: the end-to-end security of
+  // ad hoc group data communications. mcdata_adhoc_security_: the preconfigured group of each ad hoc group this client
+  // was told (a determination, a 2xx, a received communication); mcdata_adhoc_key_groups_: those groups, whose GMK is
+  // subscribed to (update_key_subscriptions) with the configured ones (mcdata.adhoc_security_groups);
+  // mcdata_media_security_group_: the one of the media plane communication in progress.
+  std::map<std::string, std::string> mcdata_adhoc_security_;
+  std::set<std::string> mcdata_adhoc_key_groups_;
+  std::string mcdata_media_security_group_;
+  std::vector<std::string> mcdata_adhoc_security_groups() const;
+  // The preconfigured group this client protects a communication to the ad hoc group spec with, or empty.
+  std::string mcdata_adhoc_key_group(const std::string &spec) const;
+  void mcdata_adhoc_security_learned(const std::string &group, const std::string &preconfigured);
+  // Ad hoc group determination (clause 24.2.7.2); determined: called with the ad hoc group identity of the 2xx.
+  void mcdata_adhoc_determine(const std::string &spec, std::function<void(const std::string &)> determined);
+
   void mcdata_send_sds(const SdsRequest &request);
 
   // PCK or GMK protection of an SDS DATA PAYLOAD (TS 24.282 clause 6.6.3.2); the key's identifier, empty if none.
+  // adhoc_key_group: the preconfigured group of the ad hoc group an ad hoc group SDS goes to (empty: none).
   std::optional<std::uint32_t> mcdata_protect_sds(const SdsRequest &request, std::vector<BodyPart> &parts,
-                                                  std::string &data);
+                                                  std::string &data, const std::string &adhoc_key_group);
   // Response to a standalone SDS, with the retry to a functional alias's selected MCData ID.
   void mcdata_sds_response(const std::string &id, const SdsRequest &retry, const SipResponse &response);
 
@@ -2376,11 +2839,47 @@ private:
   std::unique_ptr<msrp::Endpoint> mcdata_media_;
   std::string mcdata_media_dialog_, mcdata_media_role_;
   Json mcdata_media_result_ = nullptr, mcdata_media_received_ = Json::array(),
-       mcdata_media_notifications_ = Json::array();
+       mcdata_media_notifications_ = Json::array(), mcdata_media_send_failures_ = Json::array();
   // What this client will send once the MSRP connection is bound.
   std::vector<std::pair<std::string, std::string>> mcdata_media_pending_;
   std::string mcdata_media_message_id_;
   bool mcdata_media_acknowledged_ = false, mcdata_media_session_ = false;
+  // RFC 4975 section 7.1.1 with TS 24.582 clauses 6.1.1.2.1 5., 6.1.2.5.1 3., 7.1.2.1 4.: a non-200 MSRP response to a
+  // SEND of this client (its status and comment; whether this client originated the communication), handled by
+  // mcdata_media_tick
+  struct McdataMsrpRefusal {
+    unsigned status = 0;
+    std::string comment;
+    bool originating = false;
+  };
+  std::optional<McdataMsrpRefusal> mcdata_media_refused_;
+  void mcdata_media_send_failed(const McdataMsrpRefusal &refusal);
+  // RFC 6135 section 4 with TS 24.582 clauses 6.1.1.2.1 2.b, 6.1.1.3.1 2., 6.1.2.2.1 2.b and 7.1.2.1 2)b): this client
+  // the passive MSRP endpoint; the time by which the peer's connection has to be bound (mcdata_media_tick), and
+  // whether mcdata_media_ is the pre-established session's listener, lent to the communication over it (TS 24.582
+  // clause 12.1), which goes back to the session when the communication ends (mcdata_media_release_endpoint).
+  std::chrono::steady_clock::time_point mcdata_media_accept_deadline_{};
+  bool mcdata_media_on_pre_listener_ = false;
+  static constexpr std::chrono::seconds mcdata_media_accept_limit{15};
+  // The MSRP endpoint callbacks of a communication this client originated (a "sent" acknowledgement, a refusal that
+  // releases it) or answered.
+  msrp::Endpoint::Callbacks mcdata_media_callbacks(bool originating);
+  // RFC 4975 section 14: the TLS of an msrps connection, with the client's own credentials (tls.cert_file,
+  // tls.key_file, the ones of its SIP and HTTP flows) and trust (tls.ca_file): the TLS server of a connection it
+  // accepts, the TLS client of one it opens, checking the name mcdata.msrp_tls_name (default: the peer's host).
+  // fingerprint: the "a=fingerprint" of the peer's SDP (RFC 4975 section 14.4, RFC 8122): the peer's certificate is
+  // checked by it instead of by name.
+  msrp::TlsConfig mcdata_msrp_tls(const std::string &peer_host = {}, const std::string &fingerprint = {}) const;
+  // RFC 8122 section 5 (RFC 4975 section 14.4): the fingerprint of the client's certificate, for its msrps SDP; empty
+  // without one.
+  std::string mcdata_msrp_fingerprint() const;
+  // Whether this client offers MSRP over TLS ("TCP/TLS/MSRP", mcdata.msrp_tls; default TCP/MSRP).
+  bool mcdata_msrp_offer_tls() const;
+  // This client the passive endpoint of the open communication: the peer (the SDP's a=path) is expected to connect.
+  void mcdata_media_await(const msrp::Uri &peer, const std::string &fingerprint = {});
+  // The communication's MSRP endpoint released: the pre-established session's listener goes back to the session (its
+  // connection ended), any other is closed.
+  void mcdata_media_release_endpoint();
   // The media plane communications closed so far: a received message of the open SDS session carries the current
   // value, so that its disposition notification goes in that session (TS 24.582 clause 6.1.2.5).
   std::uint64_t mcdata_media_serial_ = 0;
@@ -2430,6 +2929,8 @@ private:
   std::vector<SipHeader> mcdata_priority_headers(const char *level = "emergency") const;
 
   void mcdata_priority_response(const SipResponse &response);
+  // TS 24.282 clauses 6.2.8.1.17 and 6.2.8.1.18: the priority states on the release of a communication.
+  void mcdata_priority_released();
 
   void mcdata_priority_info(const mcdata::Info &info);
 
@@ -2491,11 +2992,30 @@ private:
 
   void mcdata_group_priority(bool emergency, bool enable, bool with_alert = false);
 
-  void mcdata_session_send(const std::string &text, mcdata::DispositionRequest disposition);
+  // TS 24.582 clause 6.1.2.4 with 6.1.1.2.2 1.e. (the Reply ID IE of an SDS in reply to another one) and TS 24.282
+  // clause 6.2.2.1 7)a) (an SDS for an application: its Application ID IE)
+  void mcdata_session_send(const std::string &text, mcdata::DispositionRequest disposition,
+                           std::optional<mcdata::Uuid> in_reply_to = std::nullopt,
+                           std::optional<std::uint8_t> application = std::nullopt);
+  // Lab use only: forget the PCK contexts (TS 33.180 clause 8.5.2) shared with one user, or all of them, so that the
+  // next one-to-one payload to that user starts a new security context with an I_MESSAGE (TS 24.282 clause 9.2.2.2.1
+  // 2)c)); a bench peer whose counterpart was restarted and lost its PCKs
+  void mcdata_forget_pcks(const std::string &peer);
 
+  // The identities of an FD over the media plane (TS 24.282 clause 6.2.2.3 3), 5), 7)): the conversation and message
+  // it continues or replies to, the application it is for.
+  struct FdMediaIds {
+    std::optional<mcdata::Uuid> conversation, in_reply_to;
+    std::optional<std::uint8_t> application;
+    std::optional<std::string> extended_application;
+  };
   void mcdata_send_file_media(const std::string &target, bool group, const std::string &path, bool mandatory,
                               bool completion, const std::optional<std::string> &application_metadata = {},
-                              const std::string &priority = "normal");
+                              const std::string &priority = "normal", const FdMediaIds &ids = {});
+  // reply=<received message ID>: the conversation of a received SDS or file, and the message replied to
+  void mcdata_reply_ids(const std::string &id, std::optional<mcdata::Uuid> &conversation,
+                        std::optional<mcdata::Uuid> &in_reply_to) const;
+  static std::string mcdata_extended_application_option(const std::string &value);
 
   void mcdata_send_media_sds(const std::string &target, const std::string &text, bool group = false,
                              std::optional<unsigned> priority = std::nullopt,
@@ -2542,7 +3062,7 @@ private:
 
   SipResponse ipcon_incoming(const SipMessage &request, const mcdata::Info &info, const BodyPart &sdp);
 
-  void ipcon_close();
+  void ipcon_close(const std::vector<SipHeader> &bye_headers = {});
 
   void ipcon_transmit(const std::vector<std::uint8_t> &packet);
 
@@ -2579,6 +3099,68 @@ private:
 
   void mcdata_media_tick();
 
+  // ---- MCData pre-established session, mcdata/pre_established.cpp (TS 24.282 clause 18.3; SDS over it, clause
+  // 9.2.5; its media plane, TS 24.582 clause 12): one session at a time, established by "mcdata-pre-establish" and
+  // released by "mcdata-pre-release". While it is established and not in use, a standalone SDS over the media plane
+  // or an SDS session (one-to-one or group, normal priority) goes over it: a REFER, the participating function's
+  // re-INVITE, then the MSRP connection to the session's negotiated MSRP URI.
+  struct McdataPreSession {
+    // the INVITE dialog; the URI identifying the session (Contact of the 2xx); establishing, established, releasing
+    std::string dialog, uri;
+    std::string state = "establishing";
+    std::unique_ptr<msrp::Endpoint> listener; // the MSRP URI offered with "a=setup:actpass" (clause 18.3.1.1 1)f))
+    MsrpMedia local;                          // the offer (clause 18.3.1.1)
+    std::optional<MsrpMedia> remote;          // the participating function's answer
+    std::string ice_ufrag, ice_password;      // RFC 8839: the offer's ICE credentials (clause 18.3.2.1 10))
+    // The MCData communication using the session: "" (none), "requested" (REFER accepted), "established",
+    // "releasing" (REFER "BYE" sent); its MCData session identity (the Refer-To of the REFER "BYE", clause 9.2.5.4.1.1
+    // step 6) and the last <mcdata-communication-state> received.
+    std::string communication, communication_uri, last_state;
+    unsigned established = 0, terminated = 0; // communications established and terminated, for the user (MMI)
+    // The priority of the communication the sent REFER requested (TS 24.282 clauses 9.2.5.2.1.1 1a), 9.2.5.3.1.1
+    // 3A)/3C)): "" (none), "emergency" or "imminent"; group or one-to-one; the priority states before the REFER
+    // (restored on "establish-fail", clause 9.2.5.2.1.1 2)i)).
+    std::string priority;
+    bool priority_group = false;
+    struct States {
+      int mdegc, mdeg, mdea, mdigc, mdig, mdepc, mdepp;
+      bool emergency;
+      std::string group;
+      int mdpea = 1; // TS 24.282 annex G.4.12 (clause 9.2.5.2.1.1 2)i): restored with the others)
+    };
+    std::optional<States> before;
+    // TS 24.282 clause 24.2.2.2.1: the communication is an ad hoc group data communication (its REFER's 2xx
+    // establishes it, its release or leave is answered by the 2xx of the REFER "BYE", clauses 24.2.3.2.1 and
+    // 24.2.4.2.1; no re-INVITE of clause 9.2.5.1.2 follows either); adhoc_fd: an FD (clause 24.2.2.2.1 steps 7, 13).
+    bool adhoc = false, adhoc_fd = false;
+  };
+
+  std::unique_ptr<McdataPreSession> mcdata_pre_;
+  bool mcdata_media_pre_ = false; // the open media plane communication uses the pre-established session
+
+  void mcdata_pre_establish();
+  void mcdata_pre_answered(const SipResponse &raw);
+  void mcdata_pre_release();
+  [[nodiscard]] bool mcdata_pre_usable() const;
+  MsrpMedia mcdata_pre_media(const std::string &direction) const;
+  std::string mcdata_pre_sdp(const std::string &setup) const;
+  void mcdata_pre_refer(const std::string &target, const mcdata::Info &info, const MsrpMedia &offer,
+                        const std::vector<BodyPart> &extra_parts = {}, const std::vector<SipHeader> &extra_headers = {},
+                        const std::string &priority = {});
+  void mcdata_pre_priority_granted(const SipMessage &reinvite, const mcdata::Info &info);
+  void mcdata_pre_priority_refused(const SipResponse &response);
+  void mcdata_pre_restore_states();
+  void mcdata_pre_adhoc_refer(const mcdata::Info &info, const std::vector<std::string> &participants,
+                              const MsrpMedia &offer, const std::string &rejoin_uri,
+                              const std::string &fd_signalling = {});
+  void mcdata_pre_leave(const std::vector<SipHeader> &extra_headers = {});
+  void mcdata_pre_connect();
+  void mcdata_pre_drop_media();
+  std::optional<SipResponse> mcdata_pre_request(const SipMessage &message);
+  SipResponse mcdata_pre_reinvite(const SipMessage &message);
+  bool mcdata_pre_state(std::string_view dialog, SipCallState state);
+  void mcdata_pre_status();
+
   // ---- MCData file distribution over HTTP, mcdata/file_distribution.cpp (TS 24.282 clauses 10.2.2 to 10.2.4).
   static std::string sha256_hex(const std::string &data);
 
@@ -2605,10 +3187,13 @@ private:
     std::string target, path, called_alias, url_override, store_object;
     bool group = false, mandatory = false, completion = false, to_alias = false;
     std::optional<std::uint8_t> application;
-    std::optional<mcdata::Uuid> conversation;
+    std::optional<mcdata::Uuid> conversation, in_reply_to; // TS 24.282 clause 6.2.2.2 3), 5)
+    std::optional<std::string> extended_application;     // 6.2.2.2 7)b): the Extended application ID IE contents
     std::uint64_t available_for = 0; // seconds; 0 leaves the availability to the server
     std::optional<std::string> application_metadata; // TS 24.282 clause 6.2.2.2 12), 15.2.28
+    std::string description; // TS 24.282 clause 15.2.17: the file-description ("" for the file name)
   };
+  static std::uint64_t mcdata_file_mtime(const std::string &path);
 
   void mcdata_send_file(const FdRequest &request);
 
@@ -2627,6 +3212,16 @@ private:
   int mdea_ = 1;
   bool mcdata_emergency_ = false;
   std::string mcdata_alert_group_;
+  // TS 24.282 clause 16.2.1.1 p3: the MCData group of the most recent communication or affiliation request since the
+  // MCData service was last acquired; clause 16.2.1.2 p3: the groups of this user's outstanding emergency alerts.
+  std::string mcdata_last_group_;
+  // TS 24.282 clauses 9.2.1.2 3)-4), 10.2.1.2.2 1)-2): the conversation threads by Conversation ID.
+  Json mcdata_conversations_ = Json::object();
+  Json mcdata_thread(const mcdata::Uuid &conversation, const mcdata::Uuid &message,
+                     const std::optional<mcdata::Uuid> &in_reply_to);
+  // TS 24.484 clause 10.3.2.1 item 9 i: the <MCDataContentServerURI> of the MCData user profile ("" when absent).
+  std::string mcdata_profile_content_server_;
+  std::set<std::string> mcdata_own_alerts_;
   Json mcdata_alerts_received_ = Json::object(), mcdata_alert_last_result_ = nullptr,
        mcdata_alert_receipts_ = Json::array();
   // Cancellations of other users' alerts (with <originated-by>) awaiting their receipt, by group: the receipt
@@ -2656,6 +3251,28 @@ private:
   int mcdata_alias_subscription_result_ = 0;
   std::vector<std::pair<std::string, std::vector<std::string>>> mcdata_pending_alias_changes_;
   std::set<std::string> mcdata_takeover_possible_, mcdata_takeover_wanted_;
+  // TS 24.282 clause 22.2.1.3 p6: the status of the MCData user for each functional alias the last NOTIFY of the
+  // subscription named (activating, activated, deactivating, take-over-possible), by alias.
+  std::map<std::string, std::string> mcdata_alias_statuses_;
+
+  // MCData location rules (mcdata/location_rules.cpp): TS 24.282 clause 22.2.1.4 (functional aliases) and clause
+  // 8.2.6.2 (the MCData user profile's affiliation rules). Where the client was in each rule's areas at the last
+  // position (none before the first), the last position, the groups a rule affiliated, the aliases a location criterion
+  // activated and those the profile locks against a manual deactivation.
+  McpttProfileRules mcdata_location_rules_;
+  std::map<std::string, bool> mcdata_rule_area_inside_;
+  std::optional<location::Point> mcdata_last_position_;
+  std::set<std::string> mcdata_rule_affiliated_groups_, mcdata_aliases_by_location_, mcdata_alias_locks_;
+  void take_mcdata_profile_rules(const std::string &profile);
+  bool mcdata_rule_area_crossed(const std::string &key, const std::vector<location::Area> &areas, bool entry,
+                                double lat, double lon);
+  void mcdata_location_rules(const location::Point &position);
+  bool mcdata_rule_aliases_met(const McpttAffiliationRule &rule) const;
+  void mcdata_rules_aliases_changed(const std::set<std::string> &before);
+  void mcdata_apply_affiliation_rules(const std::map<std::string, std::pair<bool, bool>> &fulfilled,
+                                      const char *trigger);
+  void mcdata_check_manual_deaffiliation(const std::vector<std::string> &groups) const;
+  void mcdata_check_manual_alias_deactivation(const std::vector<std::string> &aliases) const;
 
   void mcdata_functional_alias(const std::string &action, const std::vector<std::string> &aliases);
 
@@ -2886,6 +3503,25 @@ private:
 
   [[nodiscard]] bool duplicate_rtp(std::span<const std::uint8_t> packet, bool multicast);
 
+  // Reordering and loss concealment of the speech received by unicast (media.reorder_ms, default 160; 0: off): how
+  // long a packet that comes ahead of a gap waits for the missing ones, the last packet decoded, and the silence in
+  // place of the lost ones.
+  [[nodiscard]] std::uint64_t unicast_reorder_ms() const;
+  struct DecodedRtp {
+    std::uint32_t ssrc;
+    std::uint16_t sequence;
+    std::uint32_t timestamp;
+  };
+  std::optional<DecodedRtp> last_decoded_rtp_;
+  void conceal_lost_speech(std::span<const std::uint8_t> packet, const std::string &sender, std::uint64_t now);
+
+  // RFC 6263 keepalives of a client behind a NAT (media.nat_keepalive_s, off unless configured), which open and keep
+  // the NAT's bindings of its speech and floor control ports, for a server that latches to them (RFC 4961).
+  std::string keepalive_dialog_;
+  std::uint64_t next_keepalive_ = 0;
+  unsigned keepalives_sent_ = 0;
+  void nat_keepalive_tick(std::uint64_t now);
+
   [[nodiscard]] bool hold_rtp(const Datagram &datagram, bool multicast);
 
   void release_held_rtp(std::uint64_t now, bool all = false);
@@ -2962,6 +3598,14 @@ private:
   // user's answer by this transaction; the call is "answering" until the Connect gives its session identity.
   std::optional<std::string> pre_session_reinvite_;
   bool pre_session_answering_ = false;
+  // This client's own call being set up without any indication to its user: a locally initiated ambient listening call
+  // (TS 24.379 clause 11.1.6.2.0, listened-to MCPTT user) or the private call a remotely initiated private call request
+  // with <notify-remote-user> "false" asked for (clause 11.1.7.2.2 3) a), 4) a)). Its call state stays "idle"; the
+  // pre-established session's Connect to it is still this client's own call (TS 24.380 clause 9.2.2.3.5). Until the
+  // call is established or ends.
+  bool own_setup_hidden_ = false;
+  // The next private call is the one of a remotely initiated private call request with <notify-remote-user> "false".
+  bool next_call_silent_ = false;
   SipResponse pre_session_call_offer(const SipMessage &message);
   // "pre-establish [implicit]" (TS 24.379 clause 8.2.1); "pre-session-modify [implicit|explicit] [update]"
   // (clause 8.3.1.1); "pre-session-release" (clause 8.4.1.1).
@@ -2972,6 +3616,9 @@ private:
   std::unique_ptr<IceAgent> pre_session_agent(const MediaDescription &local);
   // TS 24.379 clauses 8.3.1.2 and 8.4.1.2: a request in the session's dialog; nothing when it is not.
   std::optional<SipResponse> pre_session_request(const SipMessage &message);
+  std::optional<SipResponse> pre_session_request_response(const SipMessage &message);
+  // TS 24.379 clause 11.1.6.2.2.4: a SIP INFO request with a <release-reason> in the session's dialog.
+  SipResponse pre_session_info(const SipMessage &message);
   // TS 24.380 clauses 9.2.2.2.2 and 9.2.2.3.3: the session's dialog confirmed or ended; false when it is not.
   bool pre_session_state(std::string_view dialog, SipCallState state);
   bool pre_session_media(std::string_view dialog, const MediaDescription &media);
@@ -2982,10 +3629,36 @@ private:
   // Calls over the session (TS 24.379 clauses 10.1.1.2.2, 10.1.2.2.2, 6.2.4.2; TS 24.380 clause 9.2.2).
   [[nodiscard]] bool pre_session_usable() const;
   [[nodiscard]] bool call_over_pre_session() const { return dialog_.starts_with("pre-call-"); }
+  // TS 24.379 clauses 10.1.1.2.1.3 to 10.1.1.2.1.5, 10.1.2.2.1.3 to 10.1.2.2.1.5, 11.1.1.2.1.4 and 11.1.1.2.1.5 ("This
+  // clause covers both on-demand session and pre-established sessions"): the dialog of a re-INVITE the client sends
+  // during a call: the call's own, or for a call over the pre-established session, which has no dialog of its own
+  // (its "pre-call-..." identifier), the session's, sent to its remote target, the URI identifying the session (the
+  // Contact of its 200 (OK), clause 8.2.2 step 9 a). Throws when the session is gone.
+  [[nodiscard]] std::string call_reinvite_dialog() const;
+  // The SDP offer of that re-INVITE: offer_media() in the call's own dialog (clause 6.2.1); in the session's "based
+  // upon the parameters already negotiated for the pre-established session" (clause 10.1.1.2.1.3 step 6, clause
+  // 10.1.1.2.1.4 step 7; NOTE 2: the same speech and floor control media-level sections), with the call's implicit
+  // floor request (clause 6.4) and the session's ICE attributes.
+  [[nodiscard]] MediaDescription call_reinvite_offer() const;
   std::string pre_session_refer_call(const std::vector<std::string> &targets, std::vector<BodyPart> parts,
                                      std::vector<SipHeader> entry_headers, const std::vector<SipHeader> &headers,
                                      bool with_sdp);
-  void pre_session_leave();
+  // TS 24.379 clause 10.1.1.2.4.2: the rejoin of the ongoing prearranged group call `session_uri_` within the
+  // pre-established session (REFER). Returns the call's local identifier ("pre-call-...").
+  std::string pre_session_rejoin(const McpttInfo &info, const std::vector<SipHeader> &headers);
+  // TS 24.379 clause 6.2.4.2 (leave) and, release_for_all, clause 6.2.5.2 with the Reason of clause 17.2.3.2.1 1)
+  // (the release of an ad hoc group session for all).
+  void pre_session_leave(bool release_for_all = false, const std::string &release_reason = {});
+  // The same REFER "BYE" for the held call of a transfer (TS 24.379 clause 11.1.8.2.1), which was over the session.
+  void pre_session_leave_held(const CallSnapshot &held);
+  // TS 24.379 clauses 17.2.2.2.1 and 17.2.5.2.1: an ad hoc group call over the pre-established session (REFER), set
+  // up from a list, criteria or an emergency alert's group, or rejoined by its session identity. Returns the call's
+  // local identifier ("pre-call-...").
+  std::string adhoc_pre_session_refer(adhoc_refer::Request request, const std::vector<SipHeader> &headers);
+  std::string adhoc_pre_session_rejoin(const McpttInfo &info, const std::vector<SipHeader> &headers = {});
+  // TS 24.379 clauses 17.2.2.2.1 and 17.2.2.1.1 (first paragraph): whether the MCPTT service configuration allows ad
+  // hoc group calls (<allow-adhoc-group-call-support>); refuses (throws) after telling the user when it does not.
+  void require_adhoc_service_support(bool pre_established);
   bool pre_session_floor(const Datagram &datagram);
   void pre_session_message(const PreEstablishedMessage &message);
   void pre_session_connected(const PreEstablishedMessage &connect);
@@ -3027,6 +3700,8 @@ private:
   void provision_identity_keys();
   // One pass of the run loop.
   void run_once();
+  // The floor control packets waiting (run_once serves them twice a pass).
+  void floor_poll();
 
 public:
   // ---- Construction, start-up (core/client.cpp) ----
@@ -3100,7 +3775,7 @@ public:
 
   void renew_token();
 
-  void reauthorize();
+  void reauthorize(std::uint64_t csk_outlive_unix = 0);
 
   void authorization_lost(const std::string &what, const SipResponse &response);
 

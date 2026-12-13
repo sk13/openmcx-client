@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.client
@@ -174,6 +174,30 @@ class SignallingProtectionTest {
         assertEquals(1, protection.xmlVerified.get()); assertEquals(1, protection.xmlDecrypted.get())
     }
 
+    /**
+     * TS 24.379 clause 7.2.2 step 3 and TS 33.180 clause 9.2.1.4: the CSK a renewal's upload or a key download replaced
+     * still opens received XML while it may be used (annex E.6.10), until the client forgets it; then, or past its
+     * Expiry time, content under it names an XPK-ID this client does not hold (140 for the encrypted body, checked first).
+     */
+    @Test fun replacedCskOpensReceivedXmlUntilForgotten() {
+        val replaced = mutableMapOf<McService, KeyMessage>()
+        val renewing = SignallingProtection(config, { documents[it] }, { csks[it] }, { it in held }, { now }, { replaced[it] })
+        val old = csk(0x20000001, expiry = now + 30)
+        csks[McService.MCPTT] = old
+        val parts = serverParts(key(McService.MCPTT, "sip:alice.mcptt@mcx.test"))
+        csks[McService.MCPTT] = csk(0x20000005)
+        replaced[McService.MCPTT] = old
+        val opened = renewing.incoming(SipTransmission(request("NOTIFY", "sip:alice@x"), null), parts)
+        assertTrue(opened.single().text.contains("SECRET-TOKEN"))
+        now += 30 // its Expiry time
+        assertEquals("140", assertThrows(KeyError::class.java) {
+            renewing.incoming(SipTransmission(request("NOTIFY", "sip:alice@x"), null), parts) }.message!!.take(3))
+        now -= 30
+        replaced.clear() // the server answered the renewal
+        assertEquals("140", assertThrows(KeyError::class.java) {
+            renewing.incoming(SipTransmission(request("NOTIFY", "sip:alice@x"), null), parts) }.message!!.take(3))
+    }
+
     @Test fun integrityFailureIs139AndUndecryptableIs140() {
         csks[McService.MCPTT] = csk(0x20000001)
         val key = key(McService.MCPTT, "sip:alice.mcptt@mcx.test")
@@ -233,6 +257,45 @@ class SignallingProtectionTest {
         assertEquals(2, opened.size)
         assertTrue(opened[0].text.contains("sip:g@mcx.test"))
         assertArrayEquals(signallingMessage, opened[1].content)
+    }
+
+    /**
+     * TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK a renewed service authorisation
+     * replaced still opens the server's signatures, MCData signalling (SIP and MSRP) and XML that name it, while the
+     * client accepts it and within its Expiry time (annex E.6.10); what is sent is under the new CSK.
+     */
+    @Test fun replacedMcdataCskOpensReceivedSignallingAndXml() {
+        documents["mcdata"] = true to true
+        val replaced = mutableMapOf<McService, KeyMessage>()
+        val renewing = SignallingProtection(config, { documents[it] }, { csks[it] }, { it in held }, { now }, { replaced[it] })
+        val old = csk(0x20000003, expiry = now + 30)
+        csks[McService.MCDATA] = old
+        held += McService.MCDATA
+        val info = Part(McdataInfo.CONTENT_TYPE, McdataInfo(requestType = "group-sds", requestUri = "sip:g@mcx.test", clientId = "urn:uuid:1").encode().toByteArray())
+        val clear = listOf(info, Part(SignallingProtection.SIGNALLING, signallingMessage))
+        // Protected under the old CSK, as the server's requests before it held the new one.
+        val parts = renewing.outgoing(SipTransmission(sdsRequest, null), clear)
+        val new = csk(0x20000007)
+        csks[McService.MCDATA] = new
+        replaced[McService.MCDATA] = old
+        val opened = renewing.incoming(SipTransmission(fromServer, null), parts)
+        assertEquals(2, opened.size)
+        assertTrue(opened[0].text.contains("sip:g@mcx.test"))
+        assertArrayEquals(signallingMessage, opened[1].content)
+        val sealed = parts.filter { it.mediaType == SignallingProtection.SIGNALLING }
+        assertArrayEquals(signallingMessage, renewing.openMsrp(sealed).single().content)
+        // Sent under the new CSK only.
+        val sent = renewing.outgoing(SipTransmission(sdsRequest, null), clear)
+        assertEquals(new.csbId, Mikey.payloadKeyId(sent.first { it.mediaType == SignallingProtection.SIGNALLING }.content))
+        assertEquals(new.csbId, XmlProtection.keyId(sent[0].text))
+        // Past its Expiry time, or once the client no longer accepts it: refused.
+        now += 30
+        assertThrows(KeyError::class.java) { renewing.incoming(SipTransmission(fromServer, null), parts) }
+        assertThrows(KeyError::class.java) { renewing.openMsrp(sealed) }
+        now -= 30
+        replaced.clear()
+        assertThrows(KeyError::class.java) { renewing.incoming(SipTransmission(fromServer, null), parts) }
+        assertThrows(KeyError::class.java) { renewing.openMsrp(sealed) }
     }
 
     // Through the user agent.
@@ -317,5 +380,70 @@ class SignallingProtectionTest {
         val answer = core.answer()
         assertEquals(403, answer.status)
         assertTrue(answer.headers["Warning"]!!.contains("140"))
+    }
+
+    // MCVideo (TS 24.281 clauses 4.8, 6.6.2, 6.6.3 with TS 33.180 clause 9.3): the MCVideo server's requests under this
+    // client's MCVideo CSK, its own XPK-ID and its own MC service user ID.
+
+    private val videoInfo = Part(McvideoInfo.CONTENT_TYPE, McvideoInfo(sessionType = "prearranged", callingUserId = "sip:bob.mcvideo@mcx.test",
+        callingGroupId = "sip:operations@mcx.test", clientId = "urn:uuid:2").encode().toByteArray())
+
+    private fun videoServerParts(key: XmlProtection.Key, tamper: Boolean = false): List<Part> {
+        val body = XmlProtection.encrypt(videoInfo.text, key, XmlProtection.signallingProfile("mcvideo"))
+        val signatures = XmlProtection.sign(listOf(XmlProtection.SignedBody("v@s", body)), key, SignallingProtection.SIGNED_NAMESPACE)
+        val sent = if (tamper) body.replace("Encrypted", "Encrypted ") else body
+        return listOf(Part("application/sdp", "v=0\r\n".toByteArray()),
+            Part(McvideoInfo.CONTENT_TYPE, sent.toByteArray(), listOf("Content-ID" to "<v@s>")),
+            Part(SignallingProtection.SIGNED, signatures.toByteArray()))
+    }
+
+    /** TS 24.281 clause 6.6.1.4: an MCVideo INVITE's mcvideo-info verified and decrypted under the MCVideo CSK. */
+    @Test fun mcvideoInviteIsVerifiedAndDecrypted() {
+        csks[McService.MCPTT] = csk(0x20000001); csks[McService.MCVIDEO] = csk(0x20000002)
+        val key = key(McService.MCVIDEO, "sip:alice.mcvideo@mcx.test")
+        val sent = videoServerParts(key)
+        assertFalse(sent[1].text.contains("bob.mcvideo"))
+        val opened = incoming(request("INVITE", "sip:alice@x", "P-Asserted-Service" to Icsi.MCVIDEO), sent)
+        assertEquals(listOf("application/sdp", McvideoInfo.CONTENT_TYPE), opened.map { it.mediaType })
+        val info = McvideoInfo.parse(opened[1].text)
+        assertEquals("sip:bob.mcvideo@mcx.test", info.callingUserId); assertEquals("sip:operations@mcx.test", info.callingGroupId)
+    }
+
+    /** TS 24.281 clauses 6.6.3.4.2 and 6.6.2.4.2: a failed check of an MCVideo request is 403 with warning 139, an undecryptable one 140. */
+    @Test fun mcvideoRequestsRefusedWith139Or140() = withUa { ua, core ->
+        csks[McService.MCVIDEO] = csk(0x20000002)
+        val key = key(McService.MCVIDEO, "sip:alice.mcvideo@mcx.test")
+        suspend fun deliver(method: String, parts: List<Part>, branch: String): String? {
+            val (type, body) = Multipart.encode(parts)
+            val headers = Headers().add("Via", "SIP/2.0/TLS 127.0.0.1:5061;branch=$branch").add("From", "<sip:mcvideo@mcx.test>;tag=s")
+                .add("To", "<sip:alice@mcx.test>").add("Call-ID", "$branch@s").add("CSeq", "1 $method").add("Content-Type", type)
+                .add("P-Asserted-Service", Icsi.MCVIDEO).add("Contact", "<sip:mcvideo@mcx.test>")
+            ua.receive(SipRequest(method, "sip:alice@x", headers, body))
+            val answer = core.answer()
+            assertEquals(403, answer.status)
+            return answer.headers["Warning"]
+        }
+        assertTrue(deliver("INVITE", videoServerParts(key, tamper = true), "z9hG4bKv1")!!.contains("139 integrity protection check failed"))
+        val other = XmlProtection.Key(ByteArray(16) { 7 }, key.id, key.user)
+        val wrong = Part(McvideoInfo.CONTENT_TYPE, XmlProtection.encrypt(videoInfo.text, other, XmlProtection.signallingProfile("mcvideo")).toByteArray())
+        assertTrue(deliver("MESSAGE", listOf(wrong), "z9hG4bKv2")!!.contains("140 unable to decrypt XML content"))
+    }
+
+    /** TS 24.281 clause 6.6.2.1: the conference SUBSCRIBE's mcvideo-info and an alert's location encrypted; all signed. */
+    @Test fun mcvideoConferenceSubscriptionAndAlertAreProtected() {
+        documents["mcvideo"] = true to true
+        csks[McService.MCVIDEO] = csk(0x20000002); held += McService.MCVIDEO
+        val subscribe = request("SUBSCRIBE", "sip:focus@mcvideo.mcx.test", "P-Preferred-Service" to Icsi.MCVIDEO, "Event" to "conference")
+        val info = Part(McvideoInfo.CONTENT_TYPE, McvideoInfo(requestUri = "sip:operations@mcx.test", clientId = "urn:uuid:1").encode().toByteArray())
+        val parts = out(subscribe, listOf(info))
+        assertFalse(parts[0].text.contains("sip:operations@mcx.test"))
+        assertEquals(0x20000002L, XmlProtection.keyId(parts[0].text))
+        val location = Part("application/vnd.3gpp.mcvideo-location-info+xml", org.openmcx.client.mcvideo.EmergencyLocation(48.85, 2.35).encode().toByteArray())
+        val alert = out(request("MESSAGE", "sip:mcvideo@mcx.test", "P-Preferred-Service" to Icsi.MCVIDEO),
+            listOf(Part(McvideoInfo.CONTENT_TYPE, McvideoInfo(requestUri = "sip:operations@mcx.test", alert = true).encode().toByteArray()), location))
+        assertEquals(listOf(McvideoInfo.CONTENT_TYPE, "application/vnd.3gpp.mcvideo-location-info+xml", SignallingProtection.SIGNED), alert.map { it.mediaType })
+        assertTrue(XmlProtection.isProtected(alert[1].text))
+        val key = key(McService.MCVIDEO, "sip:alice.mcvideo@mcx.test")
+        assertEquals(2, XmlProtection.verify(signatures(alert), bodies(alert), key).size)
     }
 }

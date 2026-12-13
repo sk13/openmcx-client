@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
-"""Create and run an Android test lab: the OpenMCX servers of an openmcx-server checkout with
+"""Create and run an Android test lab: the OpenMCS servers of an openmcs-server checkout with
 redroid containers as the MC UEs, each running the Android client.
 
     lab/androidlab.py create --name a1 [--debug-sip]
     lab/androidlab.py up a1                 # servers and Android containers, then install and provision
     lab/androidlab.py install a1            # reinstall the debug APK and reprovision every client
     lab/androidlab.py exec a1 client-a status
+    lab/androidlab.py mock-location a1 client-a 48.03 2.03   # a fused fix (Android's test provider), e.g. into an area
     lab/androidlab.py create --name p1 --phone client-a --phone-ip 192.0.2.23   # phone mode (docs/PHONE.md)
     lab/androidlab.py create --name fd1 --phones-only --fd-max-bytes 100000000 \
         --phone-device client-a:SERIAL:192.0.2.23 --phone-device client-b:SERIAL:192.0.2.24   # two phones, large files
@@ -18,9 +19,10 @@ redroid containers as the MC UEs, each running the Android client.
     lab/androidlab.py create --name m1 --phones-only --admin --admin-image openmcx-admin:0.1 --phone-device ...   # MCX Admin manages the accounts
     lab/androidlab.py admin-activate m1 client-a --user p1   # a new user in MCX Admin, activated on the phone from its code
     lab/androidlab.py admin-activate m1 --user p2 --qr       # the same for a phone the lab does not drive: shows its QR code
-    lab/androidlab.py down a1
+    lab/androidlab.py down a1               # the containers and lab/run/a1 (--keep keeps the directory)
+    lab/androidlab.py create --name n1 --pre-established --nat-client client-a   # client-a behind a NAT router (nat_client)
 
-The server side comes from OpenMCX's own fixture generator (tools/prepare-prearranged-test.py),
+The server side comes from OpenMCS's own fixture generator (tools/prepare-prearranged-test.py),
 unchanged: its SIP core reaches these clients, which have no listener, over the connections
 they registered on (RFC 5626 flows; docs/SIP_CORE_FLOW_REUSE.md). Each client is a redroid container on the lab network, under the reference
 client's hostname, so the provisioned TLS certificates still match. It is driven over adb
@@ -45,7 +47,8 @@ ROOT = Path(__file__).resolve().parents[1]  # android/
 RUNS = ROOT / "lab" / "run"
 CLIENTS = ["client-a", "client-b", "client-c"]
 REDROID = "redroid/redroid:15.0.0_64only-latest"
-APK = ROOT / "app/build/outputs/apk/debug/app-debug.apk"
+# The debug APK that install and up put on the clients; MCX_ANDROID_APK names another (tools/regress.py --apk).
+APK = Path(os.environ.get("MCX_ANDROID_APK") or ROOT / "app/build/outputs/apk/debug/app-debug.apk")
 PACKAGE = "org.openmcx.client"
 FILES = f"/data/user/0/{PACKAGE}/files"
 CONTROL = "mcxclient-control"  # the debug build's control socket (@mcxclient-control)
@@ -115,6 +118,8 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
                                                 "jwks_uri") if key in oauth}},
         "cms": ref["endpoints"]["cms"],
         "gms": ref["endpoints"]["gms"],
+        # TS 24.545: the SEAL location management server, behind the HTTP proxy (the fixture's --location).
+        **({"lms": ref["endpoints"]["lms"]} if "lms" in ref["endpoints"] else {}),
         # TS 24.482 annex A.2.1.2: the home HTTP proxy of a forward-mode lab (--http-proxy-mode forward).
         **({"http": ref["http"]} if "proxy" in ref.get("http", {}) else {}),
         "mcptt": {"user_id": mcptt["user_id"], "psi": mcptt["service_uri"], "groups": [mcptt["group_id"]],
@@ -128,7 +133,16 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
                      and ref["gms"].get("subscription_psi") else {}),
                   **({"cms_subscription_psi": ref["cms"]["subscription_psi"]} if isinstance(ref.get("cms"), dict)
                      and ref["cms"].get("subscription_psi") else {}),
-                  "documents_on_notify": bool(ref["mcptt"].get("documents_on_notify", False))},
+                  "documents_on_notify": bool(ref["mcptt"].get("documents_on_notify", False)),
+                  # TS 24.380 clause 14.3.3: the highest floor priority the reference client asks for (--priority:
+                  # client-b 90, the others 10), offered in "mc_priority".
+                  **({"floor_priority": int(mcptt["maximum_floor_priority"])} if "maximum_floor_priority" in mcptt else {}),
+                  # TS 24.379 clause 17.1 (TS 33.180 clause 5.7): the preconfigured groups of end-to-end protected ad hoc
+                  # calls, as the reference client has them (the fixture's --protected --adhoc).
+                  **({"adhoc_security_groups": list(mcptt["adhoc_security_groups"])} if mcptt.get("adhoc_security_groups") else {}),
+                  # TS 24.379 clause 7.2.1: the services authorised by REGISTER, as the reference client is set (the
+                  # fixture's --register-auth, --fixture-arg=--register-auth).
+                  **({"authorise_by_register": True} if mcptt.get("authorise_by_register") else {})},
         "media": {"port_range": [20000, 20400], "amr_wb_mode": 2},
     }
     if mcdata:
@@ -137,6 +151,13 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
                             # MCData functional aliases (TS 24.282 clause 22): those whose MCData user list names this user.
                             "functional_aliases": [fa["id"] for fa in site.get("functional_aliases", [])
                                                    if mcdata["user_id"] in fa.get("mcdata_users", [])]}
+        # TS 24.282 clause 20.2.0a step 1: the client's address in an IP connectivity tunnel; clause 21: the message store
+        # and the notification server of the NMS REST API, as the reference client has them.
+        if (mcdata.get("ipconn") or {}).get("address"):
+            bundle["mcdata"]["ipconn"] = {"address": mcdata["ipconn"]["address"]}
+        for key in ("msgstore", "notification"):
+            if key in ref["endpoints"]:
+                bundle["mcdata"][key] = ref["endpoints"][key]
         if fd:
             bundle["mcdata"]["fd"] = fd
         # TS 33.180 clauses 8 and 9.5 (the fixture's --protected): payload protection, signalling protection under the
@@ -144,6 +165,10 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
         for key in ("protect_payload", "protect_signalling", "authenticate_payload"):
             if key in mcdata:
                 bundle["mcdata"][key] = bool(mcdata[key])
+        # TS 24.282 clause 24.1 (the fixture's --mcdata-adhoc-security): the preconfigured groups whose GMK protects the
+        # ad hoc groups' payloads end to end.
+        if mcdata.get("adhoc_security_groups"):
+            bundle["mcdata"]["adhoc_security_groups"] = list(mcdata["adhoc_security_groups"])
     mcvideo = ref.get("mcvideo")
     if mcvideo:
         # Chat groups (TS 24.281 §9.2.2) the user belongs to: joined on demand from the Call tab.
@@ -153,12 +178,93 @@ def provisioning(ref: dict, site: dict, role: str, debug: bool, fd: dict | None 
                              "chat_groups": chats, "answer_mode": "automatic",
                              # MCVideo functional aliases (TS 24.281 clause 20): those whose <mcvideo-user-list> names this user.
                              "functional_aliases": [fa["id"] for fa in site.get("functional_aliases", [])
-                                                    if mcvideo["user_id"] in fa.get("mcvideo_users", [])]}
+                                                    if mcvideo["user_id"] in fa.get("mcvideo_users", [])],
+                             # TS 24.281 clause 22.1: the same preconfigured groups for MCVideo ad hoc calls.
+                             **({"adhoc_security_groups": list(mcptt["adhoc_security_groups"])}
+                                if mcptt.get("adhoc_security_groups") else {})}
     security = ref.get("security")
     if security:
         # TS 33.180: the KMS, the Key Parameters wire profile, and what is protected (the fixture's --protected).
         bundle["security"] = {k: security[k] for k in ("kms_uri", "kms_id", "gms_uri", "key_parameter_profile", "protect_media", "protect_floor") if k in security}
     return bundle
+
+
+def square(lat: float, lon: float, half: float) -> list:
+    """A square polygon of [latitude, longitude] corners, half degrees either side of its centre (as the fixture's)."""
+    return [[lat - half, lon - half], [lat - half, lon + half], [lat + half, lon + half], [lat + half, lon - half]]
+
+
+# The areas of --location-rules, away from the fixture's reporting zone (48.01 N 2.0 E), emergency alert area
+# (48.05 N 2.05 E) and group area (48.02 N 2.02 E); every client starts near 48.0 N 2.0 E.
+RULES_ALIAS_AREA = square(48.03, 1.97, 0.003)      # incident-commander activated inside, deactivated on leaving
+RULES_AFFILIATION_AREA = square(48.03, 2.03, 0.003)  # client-a leaves its group inside, affiliates again on leaving
+RULES_MANDATORY_AREA = square(48.02, 2.0, 0.06)      # the group's mandatory geographic area: all the areas above
+
+
+# The fixture's simulated client positions (prepare-prearranged-test.py add_location), given to redroid as fused fixes.
+HOME_POSITIONS = {role: (48.0, 2.0 + 0.01 * i) for i, role in enumerate(("client-a", "client-b", "client-c", "client-d"))}
+
+
+def location_rules(site: dict, generated: Path) -> None:
+    """The location rules of TS 24.379 9A.2.1.4, 9.2.1.7.2 and 9.2.1.7.3 (TS 24.282 22.2.1.4 and 8.2.6.2), in the site
+    form of openmcs-server (services/internal/common: functional_alias_location.go, affiliation_rules.go), as the
+    conformance suite provisions them for TS 37.579-2 5.9 to 5.11:
+    - incident-commander (client-a, MCPTT and MCData) activated on entering RULES_ALIAS_AREA, deactivated on leaving it,
+      the manual deactivation locked meanwhile;
+    - client-a's group (MCPTT, and its MCData group) de-affiliated on entering RULES_AFFILIATION_AREA, affiliated on
+      leaving it, the manual de-affiliation locked while the rule holds the group;
+    - the MCPTT group's <mandatory-geographic-area> RULES_MANDATORY_AREA."""
+    alice = json.loads((generated / "client-a.json").read_text())
+    ptt_group, data_group = alice["mcptt"]["group_id"], (alice.get("mcdata") or {}).get("group_id")
+    for fa in site.get("functional_aliases", []):
+        if fa["id"].startswith("sip:incident-commander."):  # the MCPTT alias (.alias) and the MCData one (.fa)
+            fa["location_activation"] = {"enter": [{"polygon": RULES_ALIAS_AREA}]}
+            fa["location_deactivation"] = {"exit": [{"polygon": RULES_ALIAS_AREA}]}
+            fa["manual_deactivation_locked"] = True
+    rule = lambda: {"deaffiliate": {"enter": [{"polygon": RULES_AFFILIATION_AREA}]},
+                    "affiliate": {"exit": [{"polygon": RULES_AFFILIATION_AREA}]}, "manual_deaffiliation_locked": True}
+    for user in site["users"]:
+        if user["mcptt_id"] == alice["mcptt"]["user_id"]:
+            user["affiliation_rules"] = {ptt_group: rule()}
+            if data_group and "mcdata" in user:
+                user["mcdata"]["affiliation_rules"] = {data_group: rule()}
+    for group in site["groups"]:
+        if group["id"] == ptt_group:
+            group["mandatory_area"] = [{"polygon": RULES_MANDATORY_AREA}]
+
+
+def private_services(site: dict, generated: Path) -> None:
+    """The fixture's private call service rights (openmcs-server tools/prepare-prearranged-test.py --private-call
+    --private-services) for a lab of three Android clients, where client-c is a call target of its own:
+      client-a  requests call-backs (and cancels them), remotely initiated private and group calls and transfers,
+                forwards by hand, listens remotely and locally (ambient listening, TS 24.379 §11.1.6), may also call
+                "offline"; client-b forwards by hand, forces automatic commencement (a transferred user's call repeats
+                the answer mode in Priv-Answer-Mode, §11.1.1.2.1.1 14A a)) and may be listened to by its own request
+                (local-init); client-c takes calls from anyone (a transfer target) and is forwarded to client-b when it
+                does not answer in 4 s (§6.3.2.5); "offline", never registered, is forwarded to client-b at once
+                (§11.1.1.3.2 step 6). client-c's immediate forwarding of the fixture is replaced, else no call reaches it."""
+    ids = {r: json.loads((generated / f"{r}.json").read_text())["mcptt"]["user_id"] for r in CLIENTS}
+
+    def no_answer_forwarding(target: str) -> dict:
+        """Forwarding on no answer to target, in the call forwarding settings of the MCPTT user profile (TS 24.484
+        §8.3.2.7) as the server's site file gives them; replaces the fixture's own condition and target."""
+        return dict(allow_forwarding=True, forwarding_on=True, forwarding_condition="no-answer", forwarding_target=target)
+
+    offline = next((u["mcptt_id"] for u in site["users"] if u.get("username") == "offline"), None)
+    for user in site["users"]:
+        policy = user.setdefault("private_call", {})
+        if user["mcptt_id"] == ids["client-a"]:
+            policy.update(callback=True, callback_cancel=True, remote_init=True, transfer=True, forward_manual=True,
+                          ambient_remote=True, ambient_local=True)
+            policy["targets"] = sorted(set(policy.get("targets", [])) | {ids["client-b"], ids["client-c"]} | ({offline} if offline else set()))
+            user.setdefault("group_call", {})["remote_init"] = True
+        elif user["mcptt_id"] == ids["client-b"]:
+            policy.update(forward_manual=True, force_auto_answer=True, ambient_local=True)
+        elif user["mcptt_id"] == ids["client-c"]:
+            policy.pop("incoming_from", None)
+            policy.update(no_answer_forwarding(ids["client-b"]), forward_no_answer_timeout_ms=4000)
+        elif offline and user["mcptt_id"] == offline:
+            policy.update(no_answer_forwarding(ids["client-b"]))
 
 
 def host_ip() -> str:
@@ -275,6 +381,101 @@ def keycloak_at_host(fixture: Path, compose: dict, hostip: str, port: int) -> No
                     str(tls / "idms-host.ext"), "-out", str(tls / "idms.crt")], check=True, capture_output=True)
 
 
+def remove_run(name: str, image: str | None = None) -> None:
+    """down: remove lab/run/NAME, so that the name can be created again. The servers write some of its files as root
+    (fixture/artifacts), which go through a container of the lab's server image; the scenario results
+    (android-scenarios.json) go with it, so copy them first or use down --keep."""
+    lab = RUNS / name
+    if not lab.is_dir():
+        return
+    image = image or (meta(name).get("server_image") if (lab / "lab.json").exists() else None)
+    try:
+        shutil.rmtree(lab)
+    except PermissionError:
+        if not image:
+            raise
+        subprocess.run(["docker", "run", "--rm", "--entrypoint", "sh", "-v", f"{lab}:/lab", image, "-c",
+                        "rm -rf /lab/* /lab/.[!.]* 2>/dev/null; true"], check=False, capture_output=True)
+        shutil.rmtree(lab)
+    print(f"removed {lab}")
+
+
+NAT_ROUTER_IMAGE = "mcx-natrouter:1"  # lab/natrouter
+
+
+def nat_subnet() -> str:
+    """A /24 for a NAT client's network that no Docker network uses yet (192.168.200.0 to 192.168.249.0)."""
+    used = set()
+    ids = subprocess.run(["docker", "network", "ls", "-q"], capture_output=True, text=True).stdout.split()
+    if ids:
+        out = subprocess.run(["docker", "network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", *ids],
+                             capture_output=True, text=True).stdout
+        used = set(out.split())
+    for n in range(200, 250):
+        if f"192.168.{n}.0/24" not in used:
+            return f"192.168.{n}.0/24"
+    sys.exit("no free 192.168.200-249.0/24 subnet for --nat-client")
+
+
+def nat_client(compose: dict, generated: Path, role: str, template: dict, mcptt_server: str) -> dict:
+    """--nat-client: the Android client [role] behind a NAT. Its container is only on its own internal network
+    "nat" (no Docker gateway); the router (lab/natrouter) is on that network and on the lab network, and maps the
+    client's address and ports to its own on the lab network (iptables MASQUERADE: endpoint-independent mapping,
+    RFC 4787) and answers its DNS (dnsmasq, forwarding to Docker's resolver of the lab network). The client's default
+    route goes through the router (set at up: nat_routes). The servers see the router's address as the client's: SIP
+    and HTTP over their connections work as before; media sent to the SDP's address (the client's private one) does
+    not arrive, unless ICE (a pre-established session, RFC 8445) or latching (RFC 4961) gives the mapped address. The
+    MCPTT server's configuration names the client's private address as its device host ("peers"), the address of its
+    SDP. Returns the NAT's addresses, for lab.json."""
+    if subprocess.run(["docker", "image", "inspect", NAT_ROUTER_IMAGE], capture_output=True).returncode:
+        subprocess.run(["docker", "build", "-q", "-t", NAT_ROUTER_IMAGE, str(ROOT / "lab" / "natrouter")], check=True)
+    subnet = nat_subnet()
+    prefix = subnet.rsplit(".", 1)[0]
+    router, client = f"{prefix}.2", f"{prefix}.10"
+    compose.setdefault("networks", {})["nat"] = {"internal": True, "ipam": {"config": [{"subnet": subnet}]}}
+    lab_network = next(iter(template["networks"])) if isinstance(template["networks"], dict) else template["networks"][0]
+    compose["services"]["nat-router"] = {
+        "image": NAT_ROUTER_IMAGE,
+        "cap_add": ["NET_ADMIN"],
+        "sysctls": {"net.ipv4.ip_forward": "1"},
+        "networks": {lab_network: {}, "nat": {"ipv4_address": router}},
+        "command": ["sh", "-c", f"iptables-nft -t nat -A POSTROUTING -s {subnet} ! -d {subnet} -j MASQUERADE && "
+                    f"exec dnsmasq -k --no-resolv --server=127.0.0.11 --listen-address={router} --bind-interfaces"],
+    }
+    service = compose["services"][role]
+    service["networks"] = {"nat": {"ipv4_address": client}}
+    service["command"] = [c if not c.startswith("androidboot.redroid_net_dns1=") else f"androidboot.redroid_net_dns1={router}"
+                          for c in service["command"]]
+    service["depends_on"] = list(service.get("depends_on") or []) + ["nat-router"] if isinstance(service.get("depends_on"), list) \
+        else {**(service.get("depends_on") or {}), "nat-router": {"condition": "service_started"}}
+    server = generated / f"{mcptt_server}.json"
+    cfg = json.loads(server.read_text())
+    user = json.loads((generated / f"{role}.json").read_text())["mcptt"]["user_id"]
+    cfg.setdefault("peers", {})[user] = client
+    server.write_text(json.dumps(cfg, indent=2) + "\n")
+    return {"subnet": subnet, "router": router, "address": client}
+
+
+def nat_routes(name: str) -> None:
+    """--nat-client: the client's default route through the NAT router, in the main table and in the table Android's
+    netd made for its interface (policy routing by the socket's network), from a helper in its network namespace."""
+    m = meta(name)
+    for role, nat in (m.get("nat_clients") or {}).items():
+        # Once Android booted: netd has made its interface's table by then.
+        Device(name, role).connect()
+        container = f"{m['project']}-{role}-1"
+        script = (f"ip route replace default via {nat['router']} dev eth0; "
+                  f"for t in $(ip rule show | sed -n 's/.* lookup \\([^ ]*\\).*/\\1/p' | sort -u); do "
+                  f"case $t in local|main|default|local_network|legacy_system|legacy_network|unreachable) continue;; esac; "
+                  f"ip route show table $t 2>/dev/null | grep -q 'dev eth0' && ip route replace default via {nat['router']} dev eth0 table $t; done; "
+                  f"ip route show table all | grep default")
+        out = subprocess.run(["docker", "run", "--rm", "--net", f"container:{container}", "--cap-add", "NET_ADMIN",
+                              NAT_ROUTER_IMAGE, "sh", "-c", script], capture_output=True, text=True)
+        if out.returncode:
+            sys.exit(f"{role}: NAT route failed: {out.stderr.strip()}")
+        print(f"{role}: behind the NAT router {nat['router']} ({nat['address']}); routes: {out.stdout.strip()}")
+
+
 def create(args) -> None:
     openmcx = Path(args.openmcx).resolve()
     lab = RUNS / args.name
@@ -305,11 +506,37 @@ def create(args) -> None:
         # take it over), "patrol-car-12" for client-c and client-d, "incident-commander" for client-a.
         # With the private call policy, as the regression's functional-alias lab: calls to an alias are private calls.
         command += ["--functional-alias"] + ([] if args.priority else ["--private-call"])
+    if args.private_services and not args.priority and not args.functional_alias:
+        # The private call policy (TS 24.484 <private-call> rulesets), which the private call services build on.
+        command.append("--private-call")
+    if args.private_services:
+        # Private call services (TS 24.379 §10.1.5, §11.1.5 to §11.1.9) and ambient listening (§11.1.6): the
+        # fixture's rights, adapted to three Android clients below (private_services).
+        command.append("--private-services")
+    if args.pre_established:
+        # MCPTT pre-established sessions (TS 24.379 clause 8): the MCPTT server allows them, resource sharing left to
+        # the PCC deployment (mcptt.resource_sharing "rx", clause 8.1A).
+        command.append("--pre-established")
+    if args.mcdata_pre_established:
+        # MCData pre-established sessions (TS 24.282 clause 18.3): mcdata.resource_sharing "rx" (clause 18.2).
+        command.append("--mcdata-pre-established")
     if args.priority:
         # Emergency, imminent peril and emergency alerts (TS 24.379 §6.2.8, §12.1): client-a and client-b may raise
         # them, client-a may cancel an alert (its own or another user's). With the private call policy: emergency
         # private calls, client-a to anyone, client-b to client-a only.
         command += ["--priority", "--private-call"]
+    if args.chat:
+        # Chat group calls (TS 24.379 §10.1.2): a four-member chat group <group>-chat (at most 3 participants, 20 s
+        # inactivity) in every user profile, joined from the Call tab; and two restricted chat groups.
+        command.append("--chat")
+    if args.broadcast:
+        # Broadcast group calls (TS 24.379 §6.2.8.2): client-a and client-b may broadcast on the prearranged group.
+        command.append("--broadcast")
+    if args.regroup:
+        # Regroups (TS 24.379 §16) and temporary groups (TS 24.481 §6.3.14): a preconfigured group and two constituent
+        # groups, <group>-north (client-a, client-b) and <group>-south (client-c, client-d), which become the clients'
+        # own groups; client-a may regroup and form temporary groups.
+        command.append("--regroup")
     if args.floor_queue:
         # Queued floor requests (TS 24.380 §6.2.4.9, §6.3.5.4.4): the server queues a request while the floor is taken
         # and publishes <floor-control-queue> in the MCPTT service configuration, from which the app offers mc_queueing.
@@ -336,22 +563,25 @@ def create(args) -> None:
         sys.exit("--kms-via-proxy needs --transport-keys and --http-proxy-mode forward")
     if args.reference_client:
         if not args.client_image:
-            sys.exit("--reference-client needs --client-image (the mcx-client image, built with openmcx-client/linux/tools/build-image)")
+            sys.exit("--reference-client needs --client-image (the mcx-client image, built with openmcs-client/linux/tools/build-image)")
         if set(args.reference_client) & set(phones):
             sys.exit("a reference client cannot also be a phone")
     if args.client_image:
         command += ["--client-image", args.client_image]
     if args.keycloak:
-        # Keycloak as the lab's IdMS (openmcx-server tools/prepare-prearranged-test.py --keycloak): an IdMS of another
+        # Keycloak as the lab's IdMS (openmcs-server tools/prepare-prearranged-test.py --keycloak): an IdMS of another
         # vendor, whose own login page the phones' browser opens.
         if not phones or not args.phones_only or args.admin:
             sys.exit("--keycloak needs --phones-only phones (their users sign in on Keycloak's page) and no --admin")
         command += ["--keycloak", args.keycloak]
     if args.admin:
-        # MCX Admin manages the accounts (openmcx-server tools/prepare-prearranged-test.py --admin); phones activate from its codes.
+        # MCX Admin manages the accounts (openmcs-server tools/prepare-prearranged-test.py --admin); phones activate from its codes.
         if not args.admin_image:
-            sys.exit("--admin needs --admin-image (built from the openmcx-admin repository)")
+            sys.exit("--admin needs --admin-image (built from the openmcs-admin repository)")
         command += ["--admin", "--admin-image", args.admin_image]
+    # Further options of the fixture generator, as given (e.g. --private-services for a conformance lab whose peers need
+    # the private call service rights); recorded in lab.json.
+    command += list(args.fixture_arg or [])
     subprocess.run(command, check=True)
     generated = fixture / "generated"
     compose = json.loads((fixture / "compose.json").read_text())
@@ -363,7 +593,84 @@ def create(args) -> None:
         policy = user.get("private_call") or {}
         if policy.get("any_target") and not policy.get("targets"):
             policy["targets"] = [i for i in callable_ids if i != user["mcptt_id"]]
+    if args.monitor_group:
+        # TS 24.379 clause 9.2.1.2 (monitored groups): a second prearranged group in the user profiles of client-a to
+        # client-c, not provisioned as their group: the app affiliates to it only when the user monitors it.
+        members = [json.loads((generated / f"{r}.json").read_text())["mcptt"]["user_id"] for r in CLIENTS]
+        group_id = f"sip:monitor@{site['domain']}"
+        site["groups"] = [g for g in site["groups"] if g["id"] != group_id]
+        site["groups"].append(dict(id=group_id, members=members, protect_media=False, protect_floor=False))
+        for user in site["users"]:
+            if user["mcptt_id"] in members and group_id not in user["groups"]:
+                user["groups"].append(group_id)
+    # MCVideo transmission and reception priority (TS 24.581 clauses 14.2.3, 14.2.6): ROLE=N[:CAP] gives the role's user
+    # the MCVideo user profile <Priority> N (TS 24.484 clause 9.3.2.1 item 8 e) v)) and, on every MCVideo group, the
+    # server's cap CAP (default N) on the "mc_priority" it answers.
+    if args.mcvideo and args.priority:
+        # Emergency and imminent peril MCVideo ad hoc group calls (TS 24.281 clause 6.2.8.1.22) for client-a and client-b,
+        # as their group calls: <allow-emergency-adhoc-group-call>, <allow-imminent-peril-adhoc-group-call>.
+        for role in ("client-a", "client-b"):
+            video_id = json.loads((generated / f"{role}.json").read_text())["mcvideo"]["user_id"]
+            for user in site["users"]:
+                if user.get("mcvideo_id") == video_id:
+                    user.setdefault("mcvideo", {}).setdefault("adhoc_call", {"allow": True, "participation": True}).update(emergency=True, imminent=True)
+    if args.mcdata_pre_established and args.priority:
+        # MCData ad hoc group emergency alerts (TS 24.282 clause 16.2A) by client-a: its MCData user profile's
+        # <allow-activate-adhoc-group-emergency-alert> and <allow-cancel-adhoc-group-emergency-alert>. Not in the labs
+        # without MCData pre-established sessions: S14 expects client-a's ad hoc alert on MCPTT and MCVideo only.
+        alice = json.loads((generated / "client-a.json").read_text())["mcptt"]["user_id"]
+        for user in site["users"]:
+            if user["mcptt_id"] == alice:
+                user["mcdata"].update(adhoc_alert=True, adhoc_alert_cancel=True)
+    if "--mcdata-adhoc-security" in (args.fixture_arg or []) and "client-d" in (args.reference_client or []):
+        # TS 24.282 clause 24.1 between the phones and the Linux reference client: client-d (which the fixture lets
+        # receive only) may send SDS and files, take part in ad hoc group data communications and start them
+        # (<allow-adhoc-group-data-comn-participation>, clause 24.3.2.1.2 step 5).
+        linux_id = json.loads((generated / "client-d.json").read_text())["mcdata"]["user_id"]
+        for user in site["users"]:
+            if user.get("mcdata_id") == linux_id and isinstance(user.get("mcdata"), dict):
+                user["mcdata"].update(transmit_data=True, adhoc=True, adhoc_participation=True)
+    if args.mcdata_lab_hooks:
+        # The MCData server's lab-only reactions (openmcs-server src/mcdata/lab_hooks.hpp; mcdata.lab_hooks): off unless a
+        # scenario commands one ("lab <verb>" on its control FIFO, Scenarios.mcdata_lab), e.g. msrp-active (S68).
+        server_file = generated / "mcdata-server.json"
+        server = json.loads(server_file.read_text())
+        server["mcdata"]["lab_hooks"] = True
+        server_file.write_text(json.dumps(server, indent=2) + "\n")
+    for spec in getattr(args, "mcvideo_priority", None) or []:
+        role, _, value = spec.partition("=")
+        level, _, cap = value.partition(":")
+        video_id = json.loads((generated / f"{role}.json").read_text())["mcvideo"]["user_id"]
+        for user in site["users"]:
+            if user.get("mcvideo_id") == video_id:
+                user.setdefault("mcvideo", {}).setdefault("group_call", {})["priority"] = int(level)
+        for group in site["groups"]:
+            if isinstance(group.get("mcvideo"), dict):
+                group["mcvideo"].setdefault("floor_priority_caps", {})[video_id] = int(cap or level)
+    if args.regroup and args.protected:
+        # The fixture's --regroup leaves its preconfigured and constituent groups unprotected, after --protected has
+        # protected every group: protect them too, so that a regroup call is end-to-end protected under the GMK of its
+        # preconfigured group (TS 33.180 §7.3.11, §7.3.12).
+        for group in site["groups"]:
+            if group["id"].split("@")[0].endswith(("-preconf", "-north", "-south")):
+                group["protect_media"] = group["protect_floor"] = True
+    if args.private_services:
+        private_services(site, generated)
+    if args.location_rules:
+        if not (args.location and args.functional_alias):
+            sys.exit("--location-rules needs --location and --functional-alias")
+        location_rules(site, generated)
     (generated / "site.json").write_text(json.dumps(site, indent=2) + "\n")
+    if args.mcvideo_pre_established:
+        # MCVideo pre-established sessions (TS 24.281 clause 8): allowed by the MCVideo server, resource sharing left to the
+        # PCC deployment; an ad hoc group call reaches a member over the session by re-INVITE (clause 22.2.2.2.2).
+        if not args.mcvideo:
+            sys.exit("--mcvideo-pre-established needs --mcvideo")
+        for path in generated.glob("mcvideo-*.json"):
+            video = json.loads(path.read_text())
+            if isinstance(video.get("mcvideo"), dict):
+                video["mcvideo"].update(resource_sharing="rx", pre_session_adhoc_reinvite=True)
+                path.write_text(json.dumps(video, indent=2) + "\n")
     template = compose["services"]["client-a"]
     for role in ["client-a", "client-b", "client-c", "client-d"]:
         # A reference client stays: the C++ mcx-client of the fixture, as a third party beside the phones.
@@ -383,6 +690,8 @@ def create(args) -> None:
         bundle = lab / "provisioning" / role
         bundle.mkdir(parents=True)
         config = provisioning(ref, site, role, args.debug_sip, fd if role in phones else None)
+        if args.mcvideo_pre_established:
+            config["mcvideo"]["pre_established"] = True
         if args.kms_via_proxy and "security" in config:
             config["security"]["kms_via_proxy"] = True
         if role in phones:
@@ -435,6 +744,11 @@ def create(args) -> None:
             # the health service reports no battery and nothing is requested.
             "tmpfs": ["/sys/class/power_supply"],
         }
+    nat_clients = {}
+    for role in args.nat_client or []:
+        if role in phones or role not in compose["services"] or args.phones_only:
+            sys.exit(f"--nat-client {role}: not a redroid client of this lab")
+        nat_clients[role] = nat_client(compose, generated, role, template, mcptt_server_name(compose["services"]))
     if phones:
         # The phone reaches the servers through the host: publish the SIP core, the IdMS, the HTTP
         # proxy (8443 is taken by the IdMS, so on 8444) and the MCPTT server's media ports.
@@ -504,12 +818,17 @@ def create(args) -> None:
     for seed, name in enumerate(("alpha", "bravo", "charlie")):
         speech_wav(speech / f"{name}.wav", seed)
     meta_doc = {"openmcx": str(openmcx), "project": f"mcxandroid-{args.name}", "debug_sip": args.debug_sip,
-                "server_image": args.server_image, "mcvideo": args.mcvideo, "protected": args.protected, "transport_keys": args.transport_keys, "location": args.location,
-                "priority": args.priority, "floor_queue": args.floor_queue,
+                "server_image": args.server_image, "mcvideo": args.mcvideo, "protected": args.protected, "transport_keys": args.transport_keys, "location": args.location, "location_rules": args.location_rules,
+                "priority": args.priority, "floor_queue": args.floor_queue, "mcvideo_priority": args.mcvideo_priority or [],
+                "chat": args.chat, "broadcast": args.broadcast, "regroup": args.regroup, "private_services": args.private_services,
+                "pre_established": args.pre_established, "mcdata_pre_established": args.mcdata_pre_established,
+                "mcvideo_pre_established": args.mcvideo_pre_established, "mcdata_lab_hooks": args.mcdata_lab_hooks,
                 "reference_clients": args.reference_client or [], "client_image": args.client_image,
                 "admin": args.admin, "admin_image": args.admin_image, "keycloak": args.keycloak,
-                "mcptt_server": mcptt_server_name(compose["services"]),
-                "clients": [] if args.phones_only else [c for c in CLIENTS if c not in phones]}
+                "mcptt_server": mcptt_server_name(compose["services"]), "fixture_args": args.fixture_arg or [],
+                "clients": [] if args.phones_only else [c for c in CLIENTS if c not in phones and c not in (args.reference_client or [])]}
+    if nat_clients:
+        meta_doc["nat_clients"] = nat_clients
     if phones:
         meta_doc["phones"] = phones
         meta_doc["host_ip"] = hostip
@@ -607,6 +926,15 @@ class Device:
         self.adb("shell", "dumpsys", "deviceidle", "whitelist", f"+{PACKAGE}", check=False)
         self.adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.app.MainActivity")
 
+    def mock_location(self, lat: float, lon: float) -> None:
+        """A fix of the platform's fused provider, as a test provider (Android's own mock location): the app's
+        DeviceLocation then reports it and the location rules follow it, as they would a real fix (redroid has none)."""
+        self.adb("shell", "appops", "set", "com.android.shell", "android:mock_location", "allow", check=False)
+        self.adb("shell", "cmd", "location", "providers", "add-test-provider", "fused", check=False)
+        self.adb("shell", "cmd", "location", "providers", "set-test-provider-enabled", "fused", "true")
+        self.adb("shell", "cmd", "location", "providers", "set-test-provider-location", "fused", "--location", f"{lat},{lon}",
+                 "--accuracy", "10")
+
     def control(self, cmd: str, *args: str, timeout: float = 30) -> dict:
         """One request to the debug control endpoint, through an adb port forward."""
         port = int(self.adb("forward", "tcp:0", f"localabstract:{CONTROL}").strip())
@@ -698,7 +1026,7 @@ def qr(name: str, role: str, port: int, apply: bool, timeout: float) -> None:
     work.mkdir(exist_ok=True)
     cert, key = work / "server.crt", work / "server.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                    "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=openMCX profile",
+                    "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=openMCS profile",
                     "-addext", f"subjectAltName=IP:{hostip}"], check=True, capture_output=True)
     der = subprocess.run(["openssl", "x509", "-in", str(cert), "-outform", "DER"], check=True, capture_output=True).stdout
     pin = base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
@@ -848,6 +1176,9 @@ def install(name: str) -> None:
             speech.mkdir()
             for seed, wav in enumerate(("alpha", "bravo", "charlie")):
                 speech_wav(speech / f"{wav}.wav", seed)
+        if meta(name).get("location"):
+            # Each client at the fixture's position (48.0 N, 2.0 + 0.01 i E), so that its log-on report has a coordinate.
+            device.mock_location(*HOME_POSITIONS[client])
         device.install(RUNS / name / "provisioning" / client, speech)
         print(f"{client}: installed on {device.serial}")
 
@@ -856,7 +1187,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
     c = sub.add_parser("create")
-    c.add_argument("--openmcx", default=str(ROOT.parents[1] / "openmcx-server"), help="the openmcx-server checkout (default: ../openmcx-server)")
+    c.add_argument("--openmcx", default=str(ROOT.parents[1] / "openmcs-server"), help="the openmcs-server checkout (default: ../openmcs-server)")
     c.add_argument("--name", default="a1")
     c.add_argument("--debug-sip", action="store_true", help="clear SIP over TCP for capture-based checks")
     c.add_argument("--documents-on-notify", action="store_true",
@@ -865,7 +1196,7 @@ def main() -> None:
                    help="forward: the clients name each server by its URI and send their HTTP requests (but the "
                    "IdMS's and the KMS's) through the home HTTP proxy (TS 24.482 annex A.2.1.2)")
     c.add_argument("--server-image", default="openmcx-all:0.1",
-                   help="the openMCX application image of the lab, with every program (openmcx-server tools/build-images, docs/BUILD.md)")
+                   help="the openMCS application image of the lab, with every program (openmcs-server tools/build-images, docs/BUILD.md)")
     c.add_argument("--redroid", default=REDROID)
     c.add_argument("--phone", metavar="ROLE", help="a real phone takes this client's role (client-a, client-b or client-c)")
     c.add_argument("--phone-ip", help="the phone's address on the LAN")
@@ -873,6 +1204,8 @@ def main() -> None:
     c.add_argument("--phone-device", action="append", metavar="ROLE:SERIAL:IP",
                    help="a real phone takes ROLE's place (repeatable: one per phone)")
     c.add_argument("--phones-only", action="store_true", help="no redroid clients: only the phones")
+    c.add_argument("--nat-client", action="append", choices=CLIENTS, metavar="ROLE",
+                   help="this redroid client behind a NAT router (its own network, MASQUERADE; see nat_client)")
     c.add_argument("--sip-port", type=int, default=PHONE_SIP_PORT, help="host port published for the SIP core")
     c.add_argument("--idms-port", type=int, default=PHONE_IDMS_PORT, help="host port published for the IdMS")
     c.add_argument("--proxy-port", type=int, default=PHONE_PROXY_PORT, help="host port published for the HTTP proxy")
@@ -884,12 +1217,36 @@ def main() -> None:
     c.add_argument("--mcvideo", action="store_true", help="add the MCVideo server and provision MCVideo (video calls)")
     c.add_argument("--location", action="store_true",
                    help="location reporting (TS 24.379 clause 13): configurations, reports, requests and the LMS")
+    c.add_argument("--chat", action="store_true", help="a chat group (TS 24.379 clause 10.1.2) in every user profile")
+    c.add_argument("--private-services", action="store_true",
+                   help="call-back, remotely initiated calls, transfer, forwarding and ambient listening rights "
+                        "(TS 24.379 clauses 10.1.5, 11.1.5 to 11.1.9; see private_services)")
+    c.add_argument("--pre-established", action="store_true",
+                   help="the MCPTT server allows pre-established sessions (TS 24.379 clause 8; mcptt.resource_sharing rx)")
+    c.add_argument("--mcdata-pre-established", action="store_true",
+                   help="the MCData server allows pre-established sessions (TS 24.282 clause 18.3; mcdata.resource_sharing rx)")
+    c.add_argument("--mcdata-lab-hooks", action="store_true",
+                   help="the MCData server's lab-only reactions, commanded by scenarios (mcdata.lab_hooks; S68: msrp-active)")
+    c.add_argument("--mcvideo-pre-established", action="store_true",
+                   help="with --mcvideo: MCVideo pre-established sessions (TS 24.281 clause 8; mcvideo.resource_sharing rx, ad hoc "
+                        "group calls offered by re-INVITE in them), and the clients provisioned for them")
+    c.add_argument("--broadcast", action="store_true", help="broadcast group calls by client-a and client-b (TS 24.379 clause 6.2.8.2)")
+    c.add_argument("--regroup", action="store_true",
+                   help="regroups and temporary groups (TS 24.379 clause 16, TS 24.481 clause 6.3.14): constituent groups "
+                        "north (client-a, client-b) and south (client-c), client-a authorised")
+    c.add_argument("--location-rules", action="store_true",
+                   help="with --location and --functional-alias: location based functional aliases, rules based affiliation and the "
+                        "group's mandatory geographic area (TS 24.379 9A.2.1.4, 9.2.1.7; androidlab.location_rules)")
     c.add_argument("--floor-queue", action="store_true",
                    help="queued floor requests: the server queues a request while the floor is taken (scenario S18)")
+    c.add_argument("--monitor-group", action="store_true",
+                   help="a second group, sip:monitor@<domain>, in the user profiles of client-a to client-c (TS 24.379 9.2.1.2 monitoring)")
     c.add_argument("--functional-alias", action="store_true",
                    help="functional aliases (TS 24.379 clause 9A): duty-officer (client-a, client-b), patrol-car-12, incident-commander")
     c.add_argument("--priority", action="store_true",
                    help="emergency and imminent peril, and the MCPTT emergency alert (the group priority policy)")
+    c.add_argument("--mcvideo-priority", action="append", metavar="ROLE=N[:CAP]",
+                   help="with --mcvideo: the role's MCVideo user profile <Priority> N and the groups' cap on mc_priority")
     c.add_argument("--protected", action="store_true",
                    help="end-to-end protection (TS 33.180): the KMS, protected media and transmission control")
     c.add_argument("--xml-protection", action="store_true",
@@ -912,12 +1269,18 @@ def main() -> None:
     c.add_argument("--credentials-port", type=int, default=8447, help="host port published for the Credential Service (--admin)")
     c.add_argument("--reference-client", action="append", choices=["client-c", "client-d"],
                    help="keep this client of the fixture: the C++ mcx-client, as a further party beside the phones")
-    c.add_argument("--client-image", help="the mcx-client image for --reference-client (linux/tools/build-image of openmcx-client, flag --server)")
+    c.add_argument("--client-image", help="the mcx-client image for --reference-client (linux/tools/build-image of openmcs-client, flag --server)")
+    c.add_argument("--fixture-arg", action="append", metavar="ARG",
+                   help="a further option for openmcs-server tools/prepare-prearranged-test.py, as given (repeat; "
+                        "write --fixture-arg=--private-services)")
     c.add_argument("--fd-availability-seconds", type=int, default=900, help="how long an uploaded file stays available")
     c.add_argument("--file-transfer-timeout-ms", type=int, default=900_000, help="the deadline of one file upload or download")
     for action in ("up", "down", "ps", "logs", "install"):
         p = sub.add_parser(action)
         p.add_argument("name")
+        if action == "down":
+            p.add_argument("--keep", action="store_true",
+                           help="keep lab/run/NAME (fixture, provisioning, scenario results) instead of removing it")
     ip = sub.add_parser("install-phone")
     ip.add_argument("name")
     ip.add_argument("--serial", help="the phone's adb serial (adb devices); default: the one given at create")
@@ -933,6 +1296,11 @@ def main() -> None:
     q.add_argument("--port", type=int, default=8451, help="host port of the one-time profile server")
     q.add_argument("--apply", action="store_true", help="hand the link to the phone's app too (debug control import-qr)")
     q.add_argument("--timeout", type=float, default=600, help="seconds the link stays open")
+    ml = sub.add_parser("mock-location", help="set a redroid client's fused fix (Android test provider)")
+    ml.add_argument("name")
+    ml.add_argument("client")
+    ml.add_argument("lat", type=float)
+    ml.add_argument("lon", type=float)
     e = sub.add_parser("exec")
     e.add_argument("name")
     e.add_argument("client")
@@ -943,6 +1311,7 @@ def main() -> None:
         create(args)
     elif args.action == "up":
         compose(args.name, "up", "-d", "--wait")
+        nat_routes(args.name)
         install(args.name)
         media_hairpin(args.name)
         for role, phone in (meta(args.name).get("phones") or {}).items():
@@ -965,6 +1334,8 @@ def main() -> None:
             except (subprocess.CalledProcessError, RuntimeError):
                 pass
         compose(args.name, "down", "-v")
+        if not args.keep:
+            remove_run(args.name)
     elif args.action == "ps":
         compose(args.name, "ps")
     elif args.action == "logs":
@@ -975,6 +1346,8 @@ def main() -> None:
         admin_activate(args.name, args.role, args.user, args.qr)
     elif args.action == "qr":
         qr(args.name, args.role, args.port, args.apply, args.timeout)
+    elif args.action == "mock-location":
+        Device(args.name, args.client).mock_location(args.lat, args.lon)
     elif args.action == "exec":
         print(json.dumps(Device(args.name, args.client).control(args.command, *args.args), indent=2))
 

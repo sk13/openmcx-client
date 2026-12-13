@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.idms
@@ -119,7 +119,7 @@ class IdmsClient(
      * Request (an HTTP GET of the authorization endpoint), the IdMS's HTML page with the user authentication form
      * (table 5.3.2.3.2-5), the form posted to its action with the user name and password (table 5.5.4.3-1, condition
      * USERAUTH) and the cookies the page set, the 302 (Found) to the redirect URI with the authorization code, and
-     * the code exchange. An IdMS that offers no form but the OpenMCX request ID (the IdMS of OpenMCX 1.0.0) is
+     * the code exchange. An IdMS that offers no form but the OpenMCS request ID (the IdMS of OpenMCS 1.0.0) is
      * answered with POST {issuer}/login.
      */
     suspend fun loginDirect(username: String, password: String): Tokens {
@@ -243,10 +243,12 @@ class IdmsClient(
          * service ("ptt", "data", "video"), the service itself and the CMS and GMS that serve its documents, plus
          * the KMS of each protected service.
          */
-        fun scope(services: List<String>, protectedServices: List<String> = emptyList()): String =
+        fun scope(services: List<String>, protectedServices: List<String> = emptyList(), location: Boolean = false): String =
             (listOf("openid") +
                 services.flatMap { listOf("3gpp:mc:${it}_service", "3gpp:mc:${it}_config_management_service",
                     "3gpp:mc:${it}_group_management_service") } +
-                protectedServices.map { "3gpp:mc:${it}_key_management_service" }).joinToString(" ")
+                protectedServices.map { "3gpp:mc:${it}_key_management_service" } +
+                // TS 33.180 table B.4.2.2-1: the location management server's scope, for a client that uses one (lms).
+                listOfNotNull("3gpp:mc:location_management_service".takeIf { location })).joinToString(" ")
     }
 }

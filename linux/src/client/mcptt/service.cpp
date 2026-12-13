@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCPTT service authorisation, group affiliation, the affiliation and conference event subscriptions, and helpers.
@@ -103,8 +103,11 @@ void Client::failure(const std::string &what) {
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 7.2.2 (poc-settings and the CSK upload of TS 33.180 clause 5.4) or clause 9.2.1.2 (the
-// affiliation pidf+xml): the multipart body of the service authorisation or affiliation SIP PUBLISH.
-std::pair<std::string, std::string> Client::publish_body(bool affiliation) {
+// affiliation pidf+xml): the multipart body of the service authorisation or affiliation SIP PUBLISH. withdraw: the
+// PUBLISH with Expires 0 that removes the affiliation (clause 9.2.1.2 4), the user no longer interested in any group):
+// its PIDF has an empty <status> (NOTE 2 makes the PIDF optional; TS 37.579-2 tables 5.3.3.3 and 6.1.4.2.3.3 have it
+// present and empty), not the groups being left.
+std::pair<std::string, std::string> Client::publish_body(bool affiliation, bool withdraw) {
   McpttInfo info;
   info.client_id = client_id();
   info.access_token = token_;
@@ -115,8 +118,10 @@ std::pair<std::string, std::string> Client::publish_body(bool affiliation) {
     // TS 24.379 clause 9.2.1.2: the selected group (unless the user is no longer interested in it, left_selected_)
     // and the groups monitored besides it.
     std::vector<std::string> groups;
-    if (!left_selected_) groups.push_back(group());
-    groups.insert(groups.end(), monitored_groups_.begin(), monitored_groups_.end());
+    if (!withdraw) {
+      if (!left_selected_) groups.push_back(group());
+      groups.insert(groups.end(), monitored_groups_.begin(), monitored_groups_.end());
+    }
     Affiliation request{user(), client_id(), random_id(), groups, {}};
     mcptt_sent_pid_ = request.publication_id; // TS 24.379 clause 10.1.4.2.2 step 1 c): the NOTIFY naming it
     parts.push_back({"application/pidf+xml", affiliation_xml(request, false)});
@@ -154,18 +159,7 @@ std::pair<std::string, std::string> Client::affiliation_subscribe_body() {
   info.request_uri = user();
   info.client_id = client_id();
   auto parts = info_parts(info);
-  parts.push_back(
-      {"application/simple-filter+xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
-                                        "<filter-set xmlns=\"urn:ietf:params:xml:ns:simple-filter\"><ns-bindings>"
-                                        "<ns-binding prefix=\"pidf\" urn=\"urn:ietf:params:xml:ns:pidf\"/>"
-                                        "<ns-binding prefix=\"mcpttPI10\" urn=\"urn:3gpp:ns:mcpttPresInfo:1.0\"/>"
-                                        "</ns-bindings><filter id=\"" +
-                                            random_id().substr(0, 12) +
-                                            "\"><what><include>"
-                                            "//pidf:presence/pidf:tuple[@id=&quot;" +
-                                            xml_escape(client_id()) +
-                                            "&quot;]"
-                                            "</include></what></filter></filter-set>"});
+  parts.push_back({"application/simple-filter+xml", client_filter_xml(mcptt_service)});
   auto boundary = "mcx-" + random_id();
   return {"multipart/mixed; boundary=" + boundary, multipart_body(parts, boundary)};
 }
@@ -176,15 +170,7 @@ std::pair<std::string, std::string> Client::affiliation_subscribe_body() {
 // status subscription (clause 9.2.1.3), then the group key subscription.
 void Client::authorize() {
   if (logged_off_) return;
-  // TS 24.379 clause 7.2.2 step 3: a CSK for media and floor protection and for XML confidentiality or integrity
-  // protection.
-  if (keys_ && (protected_media() || protected_floor() || xml_protection() || integrity_protection())) {
-    auto [key, upload] = keys_->make_csk(service());
-    protection_.set_floor(key);
-    csk_upload_ = std::move(upload);
-    status_["csk_id"] = key.csb_id;
-    csk_ = key;
-  }
+  new_csk_upload();
   if (authorise_by_register()) {
     register_authorization([this](const SipResponse &response) {
       if (response.status_code < 200) return;
@@ -222,15 +208,42 @@ void Client::authorize() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 7.2.2 step 3 and clause 7.2.1 step 1 (protection enabled): each service authorisation, the
+// renewals with a renewed access token as well, carries "an application/mikey MIME body with the CSK", for media and
+// floor protection and for XML confidentiality or integrity protection. TS 33.180 clause 9.2.1.2: the client
+// generates the CSK; a new one each time (an I_MESSAGE is accepted once, RFC 3830 section 5.4, and the server refuses
+// a CSK-ID it holds), valid to the end of the identity key period (KeyClient::make_csk), so that a renewal after the
+// end of the period gives the server a CSK it may use again (annex E.6.10). The new CSK protects what is sent from
+// now on, the renewal request included; the floor control streams of the calls kept go on under it (RFC 3711
+// section 3.4, ProtectedCall::set_floor); the CSK it replaces is still accepted for received XML until the server
+// answers (csk_replaced_).
+void Client::new_csk_upload(std::uint64_t outlive_unix) {
+  if (!keys_ || !mcptt_csk_required()) return;
+  auto [key, upload] = keys_->make_csk(service(), outlive_unix);
+  if (authorized_ && csk_) csk_replaced_ = csk_;
+  protection_.set_floor(key, mcptt_floor_streams());
+  csk_upload_ = std::move(upload);
+  status_["csk_id"] = key.csb_id;
+  csk_ = key;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 7.2.2 step 3 (client.hpp).
+bool Client::mcptt_csk_required() const {
+  return protected_media() || protected_floor() || xml_protection() || integrity_protection();
+}
+
+//------------------------------------------------------------------------------
 // The steps after a successful service authorisation, by PUBLISH (clause 7.2.2) or by REGISTER (clause 7.2.1):
 // MCData and MCVideo authorisation, the configuration, group document (TS 24.481 clause 6.3.13.2.1) and affiliation
 // status subscriptions (clause 9.2.1.3), then the group key subscription.
 void Client::service_authorized() {
   authorization_retry_.attempts = 0;
   authorized_ = true;
-  // TS 33.180 clause 5.4: the server holds the CSK now; the renewals of the authorisation carry none (the server
-  // refuses a CSK it already has), and a new authorisation makes a new one (authorize).
+  // TS 33.180 clause 5.4: the server holds the CSK now; each renewal of the authorisation makes a new one
+  // (new_csk_upload).
   csk_upload_.clear();
+  csk_replaced_.reset();
   event("service_authorized");
   // The InitialLogOn trigger fires once the configuration it belongs to arrives (TS 24.379 clause 13.2.2).
   location_logon_pending_ = !location_.configured();
@@ -317,19 +330,22 @@ void Client::next_register() {
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 9.2.1.3: the affiliation status determination procedure: SUBSCRIBE to this user's affiliation
-// status, Expires 4294967295 (step 4). The initial subscription is followed by the key subscriptions.
-void Client::subscribe_affiliation(bool initial) {
+// status, Expires 4294967295 (step 4). The initial subscription is followed by the key subscriptions. granted, when
+// given, learns whether the subscription was granted (clause 10.1.4.2.2 step 1 b) waits for it).
+void Client::subscribe_affiliation(bool initial, std::function<void(bool)> granted) {
   auto [type, body] = affiliation_subscribe_body();
   subscription_ = sip_.subscribe(
       service(), "presence", 4294967295u, {{"P-Preferred-Service", mcptt_icsi}, {"Accept", "application/pidf+xml"}},
-      [this, initial](const SipResponse &response) {
+      [this, initial, granted = std::move(granted)](const SipResponse &response) {
         if (response.status_code < 200) return;
         if (response.status_code != 200) {
           failure("affiliation subscription: " + std::to_string(response.status_code));
+          if (granted) granted(false);
           return;
         }
         subscription_granted(response, subscription_expires_, subscription_refresh_at_);
         if (initial) schedule([this] { subscribe_keys(); });
+        if (granted) granted(true);
       },
       type, body);
 }
@@ -394,12 +410,22 @@ void Client::refresh_affiliation_subscription(bool mcvideo) {
 // PUBLISH (presence).
 void Client::affiliate() {
   if (!desired_affiliation_ || !authorized_ || group().empty()) return;
+  const auto previous_pid = mcptt_sent_pid_;
   auto [type, body] = publish_body(true);
+  // TS 24.379 clause 10.1.4.2.2 step 1 c): the PUBLISH of step 1 a) sent anew (after a 412, RFC 3903 section 5) has a
+  // new <p-id>; the NOTIFY a remote group selection waits for names that one.
+  if (auto &pending = mcptt_procedures_.selection_pending;
+      pending.is_object() && !previous_pid.empty() && pending.value("p_id", std::string{}) == previous_pid)
+    pending["p_id"] = mcptt_sent_pid_;
+  // TS 24.379 clause 10.1.1.2.1.1 p5 3): the same for the affiliation a remotely initiated call refused 403 "120"
+  // waits for.
+  if (remote_call_affiliation_ && !previous_pid.empty() && remote_call_affiliation_->p_id == previous_pid)
+    remote_call_affiliation_->p_id = mcptt_sent_pid_;
   // TS 24.379 clause 9.2.1.2: the MCPTT ICSI in P-Preferred-Service, as for every MCPTT PUBLISH.
   std::vector<SipHeader> headers{{"P-Preferred-Service", mcptt_icsi}, {"Event", "presence"}, {"Expires", "4294967295"}};
   const bool refresh = !affiliation_etag_.empty();
   if (refresh) headers.push_back({"SIP-If-Match", affiliation_etag_});
-  sip_.publish(service(), type, body, headers, [this, refresh](const SipResponse &response) {
+  sip_.publish(service(), type, body, headers, [this, refresh, pid = mcptt_sent_pid_](const SipResponse &response) {
     if (response.status_code < 200) return;
     if (response.status_code != 200) {
       failure("affiliation publication: " + std::to_string(response.status_code));
@@ -409,6 +435,9 @@ void Client::affiliate() {
       if (refresh && response.status_code == 412) {
         affiliation_etag_.clear();
         schedule([this] { affiliate(); });
+      } else if (remote_call_affiliation_ && remote_call_affiliation_->p_id == pid) {
+        // TS 24.379 clause 10.1.1.2.1.1 p5 2): the procedures of clause 9.2.1.2 not successful.
+        remote_call_affiliation_outcome(pid, false, false);
       }
       return;
     }
@@ -507,6 +536,7 @@ void Client::subscribe_conference(bool force) {
   McpttInfo info;
   info.request_uri = active_group();
   info.client_id = client_id();
+  conference_group_ = info.request_uri;
   conference_version_.reset();
   conference_members_.clear();
   const auto generation = ++conference_generation_;
@@ -532,18 +562,29 @@ void Client::subscribe_conference(bool force) {
 //------------------------------------------------------------------------------
 // TS 24.379 clause 10.1.3.2 with RFC 6665 section 4.1.2.3: "conference-unsubscribe" ends the conference event
 // subscription by an in-dialog SUBSCRIBE with Expires 0; the final NOTIFY is still answered (retired_conferences_).
+// The termination is "according to IETF RFC 6665", which needs only Expires 0 in the dialog; the SUBSCRIBE also
+// repeats the Accept-Contact and the mcptt-info body of the subscription (items 4) and 8)), as TS 37.579-2 table
+// 6.1.3.1.3.3-14 has it. A final response other than 2xx leaves the server's subscription in place: reported.
 void Client::unsubscribe_conference() {
   if (conference_subscription_.empty()) throw std::runtime_error("no conference event subscription");
   const auto dialog = conference_subscription_;
-  sip_.request_in_dialog(dialog, "SUBSCRIBE", {}, {},
-                         {{"Event", "conference"},
-                          {"Expires", "0"},
-                          {"Accept", "application/conference-info+xml"},
-                          {"P-Preferred-Service", "urn:urn-7:3gpp-service.ims.icsi.mcptt"}},
-                         [this](const SipResponse &response) {
-                           if (response.status_code >= 200)
-                             event("conference_unsubscribed", {{"status", response.status_code}});
-                         });
+  McpttInfo info;
+  info.request_uri = conference_group_.empty() ? active_group() : conference_group_;
+  info.client_id = client_id();
+  sip_.request_in_dialog(
+      dialog, "SUBSCRIBE", "application/vnd.3gpp.mcptt-info+xml", mcptt_info_xml(info),
+      {{"Event", "conference"},
+       {"Expires", "0"},
+       {"Accept", "application/conference-info+xml"},
+       {"P-Preferred-Service", "urn:urn-7:3gpp-service.ims.icsi.mcptt"},
+       {"Accept-Contact", "*;+g.3gpp.mcptt;require;explicit"},
+       {"Accept-Contact", "*;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mcptt\";require;explicit"}},
+      [this](const SipResponse &response) {
+        if (response.status_code < 200) return;
+        status_["conference_unsubscribe_status"] = response.status_code;
+        event("conference_unsubscribed", {{"status", response.status_code}});
+        if (response.status_code >= 300) failure("conference unsubscribe: " + std::to_string(response.status_code));
+      });
   if (retired_conferences_.size() >= 32) retired_conferences_.erase(retired_conferences_.begin());
   retired_conferences_[dialog] = session_uri_;
   conference_subscription_.clear();

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Group management client (TS 24.481 clauses 6.3.2 to 6.3.15) and configuration management client
@@ -412,6 +412,7 @@ void Client::take_profile_groups(const std::string &profile) {
     event("profile_warning", {{"reason", std::string("PrivateCallKMSURI: ") + error.what()}});
   }
   status_["profile_private_call_kms"] = private_call_kms_;
+  take_profile_rules(profile); // TS 24.379 clauses 9A.2.1.4 and 9.2.1.7.2 (mcptt/location_rules.cpp)
   profile_body_ = profile;
   status_["profile_groups"] = profile_groups_;
 }
@@ -645,6 +646,27 @@ std::optional<SipResponse> Client::group_document_notify(const SipMessage &messa
             members.push_back(response.body.substr(uri + 5, response.body.find('"', uri + 5) - uri - 5));
         }
         document["members"] = members;
+        // TS 24.481 clause 6.3.14.3 with TS 24.380 clause 13.3.3 item 2. A): the temporary MCPTT group formed from
+        // this group, whose GMK keys this group's calls once held (call_key_group_of).
+        if (response.status == 200) {
+          std::string temporary;
+          try {
+            const auto tgis = group_regrouped_tgis(response.body);
+            if (!tgis.empty()) temporary = tgis.front();
+          } catch (const std::exception &) {
+          }
+          const auto known = mcptt_temporary_of_.find(group);
+          const bool changed = temporary.empty() ? known != mcptt_temporary_of_.end()
+                                                 : known == mcptt_temporary_of_.end() || known->second != temporary;
+          if (changed) {
+            if (temporary.empty())
+              mcptt_temporary_of_.erase(group);
+            else
+              mcptt_temporary_of_[group] = temporary;
+            status_["temporary_groups"] = mcptt_temporary_of_;
+            update_key_subscriptions();
+          }
+        }
         // TS 24.481 clause 6.3.14.3 and TS 33.180 clause 5.7: a temporary group formed from this group
         // (<on-network-regrouped>): its GMK is needed for MCData group communications on it
         if (response.status == 200 && mcdata_enabled()) {

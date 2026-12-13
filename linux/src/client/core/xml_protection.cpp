@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // XML integrity and confidentiality protection of SIP bodies under the client-server key (CSK), MCPTT and MCVideo.
@@ -7,6 +7,7 @@
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19),
 // TS 33.180 V19.4.0 (Rel-19).
 
+#include "bodies.hpp"
 #include "client.hpp"
 #include "xml_gate.hpp"
 
@@ -78,47 +79,12 @@ bool Client::xml_protection() const {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 4.8: the MCPTT XML MIME bodies that carry sensitive application data to encrypt.
-bool Client::mcptt_xml_part(const std::string &type) {
-  return type == mcptt_mime || type == resource_lists_mime || type == "application/pidf+xml" ||
-         type == mcptt_location_mime || type == "application/conference-info+xml";
-}
+// TS 24.379 clause 4.8: the MCPTT XML MIME bodies that carry sensitive application data to encrypt (bodies.hpp).
+bool Client::mcptt_xml_part(const std::string &type) { return bodies::mcptt_xml_part(type); }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 4.8 and clause 6.6.2.3.3: the XML elements and the URI attributes that are encrypted.
-const xmlsec::Profile &Client::mcptt_xml_profile() {
-  static const xmlsec::Profile profile{{"mcptt-access-token",
-                                        "mcptt-request-uri",
-                                        "mcptt-calling-user-id",
-                                        "mcptt-called-party-id",
-                                        "mcptt-calling-group-id",
-                                        "mcptt-client-id",
-                                        "originated-by",
-                                        "associated-group-id",
-                                        "location-of-functional-alias-URI",
-                                        "emergency-ind",
-                                        "alert-ind",
-                                        "imminentperil-ind",
-                                        "CurrentServingEcgi",
-                                        "NeighbouringEcgi",
-                                        "MbmsSaId",
-                                        "MbsfnArea",
-                                        "CL_5GMbsfsaArea",
-                                        "CurrentServingNcgi",
-                                        "CL_NeighbouringNcgi",
-                                        "CL_BearingAndSpeed",
-                                        "longitude",
-                                        "latitude",
-                                        "altitude",
-                                        "horizontalaccuracy",
-                                        "verticalaccuracy"},
-                                       {{"entry", "uri"},
-                                        {"presence", "entity"},
-                                        {"affiliation", "group"},
-                                        {"functionalAlias", "functionalAliasID"},
-                                        {"user", "entity"}}};
-  return profile;
-}
+// TS 24.379 clause 4.8 and clause 6.6.2.3.3: the XML elements and the URI attributes that are encrypted (bodies.hpp).
+const xmlsec::Profile &Client::mcptt_xml_profile() { return bodies::mcptt_xml_profile(); }
 
 //------------------------------------------------------------------------------
 // Helper: whether a SIP transmission belongs to MCData (protected by the MCData service, not here). An MCData request
@@ -294,19 +260,29 @@ bool Client::unprotected_subscription(const SipTransmission &transmission, const
 // (clause 6.6.2.4.2) under the MCPTT or MCVideo CSK. A request naming an XPK-ID this client does not hold is
 // refused first (xml_gate::refuse_unknown_keys: 403 with 139 or 140).
 std::vector<BodyPart> Client::protect_incoming(const SipTransmission &transmission, std::vector<BodyPart> parts) {
-  // The XPK a body names: this client's MCPTT CSK or its MCVideo CSK (TS 24.281 clause 6.6.2.2).
+  // The XPK a body names: this client's MCPTT CSK or its MCVideo CSK (TS 24.281 clause 6.6.2.2), or the one a
+  // renewed service authorisation replaces until the server answers (csk_replaced_, mcvideo_csk_replaced_), while it
+  // may be used (TS 33.180 annex E.6.10).
   const auto key_for = [this](std::optional<std::uint32_t> id) -> std::optional<xmlsec::Key> {
     if (id && csk_ && *id == csk_->csb_id) return xml_key();
     if (id && mcvideo_csk_ && *id == mcvideo_csk_->csb_id) return mcvideo_xml_key();
-    return std::nullopt;
+    const auto replaced = [&id](const std::optional<keying::KeyMessage> &csk,
+                                const std::string &owner) -> std::optional<xmlsec::Key> {
+      if (!id || !csk || *id != csk->csb_id) return std::nullopt;
+      keying::require_in_use(*csk, static_cast<std::uint64_t>(std::time(nullptr)));
+      return xmlsec::Key{csk->key, csk->csb_id, owner};
+    };
+    if (auto key = replaced(csk_replaced_, user())) return key;
+    return replaced(mcvideo_csk_replaced_, mcvideo_user());
   };
   if (!transmission.response)
     xml_gate::refuse_unknown_keys(
         parts, signed_mime,
         // The XPK-IDs held: the MCPTT, MCVideo and MCData CSKs (the MCData CSK also while it is uploaded, below).
         [this](std::uint32_t id) {
-          return (csk_ && csk_->csb_id == id) || (mcvideo_csk_ && mcvideo_csk_->csb_id == id) ||
-                 (mcdata_csk_ && mcdata_csk_->csb_id == id);
+          const auto names = [id](const std::optional<keying::KeyMessage> &csk) { return csk && csk->csb_id == id; };
+          return names(csk_) || names(mcvideo_csk_) || names(mcdata_csk_) || names(csk_replaced_) ||
+                 names(mcvideo_csk_replaced_) || mcdata_replaced_csk(id);
         },
         [](const std::string &type) { return mcptt_xml_part(type) || mcvideo_xml_part(type) || mcdata_xml_part(type); });
   if (!csk_ && !mcvideo_csk_ && !mcdata_csk_) return parts;
@@ -316,6 +292,11 @@ std::vector<BodyPart> Client::protect_incoming(const SipTransmission &transmissi
     if (const auto data = mcdata_integrity_key(true); id && data && *id == data->id) {
       require_mcdata_csk_in_use();
       return data;
+    }
+    // The MCData CSK a renewed service authorisation replaces, while it is accepted (mcdata_replaced_csk).
+    if (const auto *replaced = mcdata_replaced_csk(id)) {
+      keying::require_in_use(*replaced, static_cast<std::uint64_t>(std::time(nullptr)));
+      return xmlsec::Key{replaced->key, replaced->csb_id, mcdata_user()};
     }
     return key_for(id);
   };
@@ -358,7 +339,7 @@ std::vector<BodyPart> Client::protect_incoming(const SipTransmission &transmissi
       throw std::runtime_error("140 an element of type Encrypted without <EncryptedData>");
     if (!xmlsec::is_protected(part.body)) continue;
     const auto id = xmlsec::key_id(part.body);
-    if (mcdata || (id && mcdata_csk_ && *id == mcdata_csk_->csb_id)) continue;
+    if (mcdata || (id && mcdata_receiving_csk(*id))) continue;
     auto key = key_for(id);
     // TS 24.281 annex F.1.3 3)b) iii) and NOTE 2: without a <KeyInfo> the XPK is "known to sender and the receiver
     // by other means": the CSK of the service the message belongs to (clause 6.6.2.2: the XPK is the CSK).

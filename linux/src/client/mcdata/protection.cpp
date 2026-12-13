@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCData payload, signalling and XML protection, MCData client side: PCK, GMK and CSK protected payloads, payload
@@ -95,6 +95,24 @@ void Client::require_mcdata_csk_in_use() const {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK a renewed service authorisation
+// replaced, if received content names it by its CSK-ID while it is accepted (client_rules::replaced_csk_accepted).
+// The caller checks its Expiry time (annex E.6.10).
+const keying::KeyMessage *Client::mcdata_replaced_csk(std::optional<std::uint32_t> id) const {
+  if (!id || !mcdata_csk_replaced_ || mcdata_csk_replaced_->csb_id != *id) return nullptr;
+  return client_rules::replaced_csk_accepted(mcdata_csk_replaced_until_, std::time(nullptr)) ? &*mcdata_csk_replaced_
+                                                                                             : nullptr;
+}
+
+//------------------------------------------------------------------------------
+// The CSK that received content names by its CSK-ID: the MCData CSK (also while it is uploaded), or the replaced
+// one (mcdata_replaced_csk).
+const keying::KeyMessage *Client::mcdata_receiving_csk(std::uint32_t id) const {
+  if (mcdata_csk_ && mcdata_csk_->csb_id == id) return &*mcdata_csk_;
+  return mcdata_replaced_csk(id);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 6.5.3.3.1: integrity protection of the XML MIME bodies sent to the MCData server, as the
 // <integrity-protection> of the MCData service configuration document enables it ("set to "true" or no
 // <integrity-protection> element is present"). False until that document has been read.
@@ -180,12 +198,20 @@ std::vector<BodyPart> Client::mcdata_encrypt_xml(std::vector<BodyPart> parts, co
 //------------------------------------------------------------------------------
 // TS 24.282 clause 6.5.2.4: decrypt the confidentiality protected XML content of received MIME bodies. The CSK
 // being uploaded in the service authorisation (clause 7.2.2 step 3) also opens them: the server's first protected
-// request (e.g. the location configuration) can overtake its 200 (OK) to the authorisation.
+// request (e.g. the location configuration) can overtake its 200 (OK) to the authorisation. Content that names the
+// CSK a renewed service authorisation replaces (its XPK-ID) is opened with that one while it is accepted
+// (mcdata_replaced_csk), within its Expiry time.
 std::vector<BodyPart> Client::mcdata_decrypt_xml(std::vector<BodyPart> parts) {
   const auto key = mcdata_xml_key(true);
   for (auto &part : parts) {
     if (!mcdata_xml_part(part.content_type) || !xmlsec::is_protected(part.body)) continue;
     if (!key) throw std::runtime_error("encrypted XML without an XPK");
+    if (const auto *replaced = mcdata_replaced_csk(xmlsec::key_id(part.body))) {
+      keying::require_in_use(*replaced, static_cast<std::uint64_t>(std::time(nullptr)));
+      part.body = xmlsec::decrypt(part.body, xmlsec::Key{replaced->key, replaced->csb_id, mcdata_user()});
+      ++mcdata_xml_decrypted_;
+      continue;
+    }
     require_mcdata_csk_in_use();
     part.body = xmlsec::decrypt(part.body, *key);
     ++mcdata_xml_decrypted_;
@@ -246,18 +272,19 @@ Client::mcdata_seal_msrp(std::vector<std::pair<std::string, std::string>> parts)
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 6.6.3.2 with TS 33.180 clause 8.5.4: open the MCData Data signalling messages protected under the
-// CSK; clear signalling while protection is in use is refused.
+// CSK; clear signalling while protection is in use is refused. A message under the CSK a renewed service
+// authorisation replaces (its DPPK-ID) is opened with that one while it is accepted (mcdata_replaced_csk).
 std::vector<BodyPart> Client::mcdata_open_signalling(std::vector<BodyPart> parts) {
-  const auto *key = mcdata_signalling_key();
-  if (!key) throw std::runtime_error("no CSK for MCData signalling");
-  // TS 33.180 annex E.6.10: nothing is opened under the CSK past its Expiry time (the message is refused).
-  keying::require_in_use(*key, static_cast<std::uint64_t>(std::time(nullptr)));
+  if (!mcdata_signalling_key()) throw std::runtime_error("no CSK for MCData signalling");
   for (auto &part : parts) {
     if (part.content_type != mcdata::signalling_mime) continue;
     if (part.body.empty() || !(static_cast<std::uint8_t>(part.body[0]) & 0x40))
       throw std::runtime_error("clear signalling while signalling protection is in use");
     const std::span bytes(reinterpret_cast<const std::uint8_t *>(part.body.data()), part.body.size());
-    if (keying::payload_key_id(bytes) != key->csb_id) throw std::runtime_error("signalling under another key");
+    const auto *key = mcdata_receiving_csk(keying::payload_key_id(bytes));
+    if (!key) throw std::runtime_error("signalling under another key");
+    // TS 33.180 annex E.6.10: nothing is opened under a CSK past its Expiry time (the message is refused).
+    keying::require_in_use(*key, static_cast<std::uint64_t>(std::time(nullptr)));
     // TS 33.180 annex F.1.5 (last paragraph): CSK signalling, the one use of DP_AES_256_GCM, accepted as well.
     const auto opened = keying::open_payload(bytes, key->key, payload_profile(), true);
     if (opened.plain.empty() || (opened.message_type & 0x3f) != (opened.plain[0] & 0x3f) || (opened.plain[0] & 0xc0))
@@ -298,6 +325,15 @@ std::uint64_t Client::data_pck_end(const keying::KeyMessage &key) const {
 }
 
 //------------------------------------------------------------------------------
+// Lab use only ("mcdata-pck-forget [<MCData ID>]"): the PCK contexts with the user (all of them when empty) dropped;
+// the next one-to-one payload to that user carries a new PCK in an I_MESSAGE (mcdata_pck_for).
+void Client::mcdata_forget_pcks(const std::string &peer) {
+  const auto before = mcdata_pcks_.size();
+  std::erase_if(mcdata_pcks_, [&peer](const auto &entry) { return peer.empty() || entry.second.peer == peer; });
+  event("mcdata_pcks_forgotten", {{"peer", peer}, {"dropped", before - mcdata_pcks_.size()}});
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.2.2.1 step 2c: an existing unexpired context with the peer, or a new PCK
 // whose I_MESSAGE the request carries in an application/mikey body.
 std::pair<keying::KeyMessage, std::string> Client::mcdata_pck_for(const std::string &peer) {
@@ -320,6 +356,7 @@ std::pair<keying::KeyMessage, std::string> Client::mcdata_pck_for(const std::str
   auto [key, message] = mcdata_keys_->make_pck(peer, kms);
   if (mcdata_pcks_.size() >= 256) throw std::runtime_error("MCData PCK context capacity reached");
   mcdata_pcks_[key.csb_id] = {key, peer, data_pck_end(key), kms};
+  keylog_pck(key, mcdata_user()); // lab use only (MCX_PCK_KEYLOGFILE)
   status_["mcdata_pck_kms"] = {{"target", peer}, {"kms_uri", kms}, {"source", source}, {"known", true}};
   event("mcdata_pck_kms", status_["mcdata_pck_kms"]);
   return {key, message};
@@ -432,7 +469,9 @@ std::pair<std::string, std::string> Client::mcdata_target_kms(const std::string 
 // holds a certificate of (2.); then "a new MIKEY message using the selected KMSs", else the communication fails.
 bool Client::mcdata_kms_redirect(const SipResponse &response) {
   const auto body = krr_body(response);
-  const auto target = mcdata_media_peer_;
+  // The INVITE's target, not mcdata_media_peer_: a failure response ends the dialog (RFC 3261 13.2.2.3) and the
+  // dialog's end clears the communication's peer before the response reaches this handler.
+  const auto target = mcdata_krr_peer_;
   if (!body || target.empty() || !mcdata_keys_ || !mcdata_media_retry_) return false;
   Json record{{"target", target}};
   std::string chosen;
@@ -500,6 +539,43 @@ keying::KeyMessage Client::mcdata_gmk_for(const std::string &group) const {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 24.1 with TS 24.481 clause 6.3.13.2.1: the preconfigured groups configured for the end-to-end
+// security of ad hoc group data communications (mcdata.adhoc_security_groups), whose GMK is subscribed to from the
+// start.
+std::vector<std::string> Client::mcdata_adhoc_security_groups() const {
+  if (!mcdata_enabled()) return {};
+  return cfg_.at("mcdata").value("adhoc_security_groups", std::vector<std::string>{});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 24.2.2.1.1 and 9.2.2.2.1 3A): the preconfigured group whose GMK protects what this client sends to
+// the ad hoc group spec names ("group=<ad hoc group>": the one that group was given; users or criteria: the first
+// configured one), or empty: not protected (client_rules::mcdata_adhoc_key_group).
+std::string Client::mcdata_adhoc_key_group(const std::string &spec) const {
+  if (!mcdata_protected()) return {};
+  std::string known;
+  if (spec.starts_with("group="))
+    if (const auto found = mcdata_adhoc_security_.find(spec.substr(6)); found != mcdata_adhoc_security_.end())
+      known = found->second;
+  return client_rules::mcdata_adhoc_key_group(known, mcdata_adhoc_security_groups());
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 24.2.7.2 (on the 200 (OK): "shall store [...] the preconfigured MCData group ID"), 24.2.2.1.1 (on
+// the 2xx, step 3) and 24.2.2.1.2 step 6: the preconfigured group of an ad hoc group as this client was told it
+// (empty: none, the group is in the clear), kept for what it sends to the group later; its GMK is subscribed to.
+void Client::mcdata_adhoc_security_learned(const std::string &group, const std::string &preconfigured) {
+  if (group.empty()) return;
+  const auto key_group = client_rules::adhoc_key_group(preconfigured, {});
+  if (mcdata_adhoc_security_.size() >= 64 && !mcdata_adhoc_security_.contains(group))
+    mcdata_adhoc_security_.erase(mcdata_adhoc_security_.begin());
+  mcdata_adhoc_security_[group] = key_group;
+  if (key_group.empty()) return;
+  if (mcdata_adhoc_key_groups_.insert(key_group).second) update_key_subscriptions();
+  event("mcdata_adhoc_security", {{"group", group}, {"key_group", key_group}});
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 clause 8.5.1: the Protected Payload message of an MCData message under a key (a DPPK or the CSK); it
 // inherits the message type with bit 7 set. DP_AES_128_GCM: for a PCK or GMK the only algorithm with a key (annex
 // E.1.1, F.1.5); for the CSK the default of table 8.5.4.1-1 NOTE 6, as no key download indicates another (TS 24.282
@@ -534,6 +610,7 @@ void Client::mcdata_accept_pck(const std::string &encoded, const std::string &se
   auto [key, initiator] = mcdata_keys_->accept_pck(sender, encoded);
   if (mcdata_pcks_.size() >= 256) throw std::runtime_error("MCData PCK context capacity reached");
   mcdata_pcks_[key.csb_id] = {key, initiator, data_pck_end(key)};
+  keylog_pck(key, mcdata_user()); // lab use only (MCX_PCK_KEYLOGFILE)
   event("mcdata_pck_accepted", {{"from", sender}, {"pck_id", key.csb_id}});
 }
 
@@ -552,7 +629,10 @@ const keying::KeyMessage &Client::mcdata_dppk(std::uint32_t id, const mcdata::In
   } else if (id >> 28 == 0) {
     const auto found = group_keys_.find(id);
     if (found == group_keys_.end() || info.calling_group.empty()) throw std::runtime_error("unknown group key");
-    keying::require_active(found->second, info.calling_group, static_cast<std::uint64_t>(std::time(nullptr)));
+    // TS 24.282 clause 24.2.2.1.2 step 6: an ad hoc group's payloads are under the GMK of its preconfigured group.
+    keying::require_active(found->second,
+                           client_rules::mcdata_payload_key_group(info.calling_group, info.preconfigured_group),
+                           static_cast<std::uint64_t>(std::time(nullptr)));
     key = &found->second;
   } else
     throw std::runtime_error("DPPK-ID is neither a PCK-ID nor a GMK-ID");

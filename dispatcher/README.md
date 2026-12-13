@@ -1,10 +1,10 @@
-# The OpenMCX dispatcher (v1)
+# The OpenMCS dispatcher (v1)
 
 A dispatcher position in the browser: the MCX client engine (`mcx-client`, built from [`../linux`](../linux)) runs as
 a child of a small Go web service, and the browser drives it. A dispatcher is an MC user with more rights (TS 23.280);
-v1 uses only services the OpenMCX servers already implement and needs no server change. Options not in v1 are shown
-greyed as "coming soon". The commands below run from the root of the openmcx-client repository, with openmcx-server
-checked out beside it (`../openmcx-server`).
+v1 uses only services the OpenMCS servers already implement and needs no server change. Options not in v1 are shown
+greyed as "coming soon". The commands below run from the root of the openmcs-client repository, with openmcs-server
+checked out beside it (`../openmcs-server`).
 
 ## How it is built
 
@@ -24,9 +24,10 @@ checked out beside it (`../openmcx-server`).
 - One engine, one call at a time: the engine keeps one MCPTT call (and one MCVideo call) in one dialog. Several
   monitored groups, simultaneous group calls with a private or emergency call on top, remote affiliation, video,
   recording, a map and operator handoff are not in v1 (greyed in the UI).
-- One operator per position at a time. A sign-out does not remove the SIP registration (the shared SIP library has
-  no unregister): it lapses within `register_expires`. Suspension in MCX Admin ends a session within the token
-  lifetime, Revoke devices within `register_expires`.
+- One operator per position at a time. A session's end has the engine log off before it stops (its `log-off`
+  command: each MC service authorisation removed, TS 24.379 clause 7.2.1A, then the SIP de-registration), waiting
+  up to 5 s for the de-registration's answer. Suspension in MCX Admin ends a session within the token lifetime,
+  Revoke devices within `register_expires`.
 - A dispatcher's rights are provisioning: the servers enforce them as for any MC user. The dispatcher UI creates no
   users and edits no policy; MCX Admin does.
 - Server limits that matter to a dispatcher: the server applies none of the simultaneous-call limits of the user
@@ -104,7 +105,7 @@ configuration with `"oauth": {"login": "browser", ...}` and no password signs th
 ## Build and run
 
 ```
-linux/tools/build-image -t openmcx-client:dispatcher   # the engine; --server <path> if openmcx-server is elsewhere
+linux/tools/build-image -t openmcx-client:dispatcher   # the engine; --server <path> if openmcs-server is elsewhere
 docker build -t openmcx-dispatcher:disp --build-arg CLIENT_IMAGE=openmcx-client:dispatcher dispatcher
 ```
 
@@ -222,14 +223,14 @@ Nothing else reaches the engine.
 ## Lab test
 
 ```
-python3 ../openmcx-server/tools/prepare-prearranged-test.py --directory <lab> --project disp --private-call --mcdata \
+python3 ../openmcs-server/tools/prepare-prearranged-test.py --directory <lab> --project disp --private-call --mcdata \
   --priority --broadcast --chat --functional-alias --msgstore --adhoc \
   --image openmcx:<tag> --client-image openmcx-client:dispatcher
 python3 dispatcher/lab/prepare.py <lab>                       # client-c becomes the dispatcher on 127.0.0.1:18080,
                                                               # with the lab's widest MCPTT and MCData rights
                                                               # (and every functional alias, with take-over;
                                                               # ad hoc group calls, changing their participants)
-../openmcx-server/.cache/deps/docker-compose-linux-x86_64 -p disp -f <lab>/compose.json up -d --wait   # openmcx-server's compose binary
+../openmcs-server/.cache/deps/docker-compose-linux-x86_64 -p disp -f <lab>/compose.json up -d --wait   # openmcs-server's compose binary
 python3 dispatcher/lab/scenario.py <lab> --project disp       # DSP-01..08
 python3 dispatcher/lab/actions_scenario.py <lab> --project disp   # DSP-09..16; the lab with --priority --broadcast --chat
 python3 dispatcher/lab/services_scenario.py <lab> --project disp  # DSP-17..24
@@ -260,8 +261,8 @@ docker run --rm --network host --add-host idms:$(docker inspect -f '{{range .Net
                                                                      # add "http://127.0.0.1:18080/ client-c 120" for BL-05b
 ```
 
-With Keycloak as IdMS (openmcx-server `prepare-prearranged-test.py --keycloak <image>`, which docs/USAGE.md of
-openmcx-server describes), the same check runs on Keycloak's login page: `prepare.py --browser-login` registers the
+With Keycloak as IdMS (openmcs-server `prepare-prearranged-test.py --keycloak <image>`, which docs/USAGE.md of
+openmcs-server describes), the same check runs on Keycloak's login page: `prepare.py --browser-login` registers the
 callback at Keycloak's client too, and the dispatcher is left out of `keycloak-sign-in.py` (`client-a client-b
 client-d`). Keycloak keeps the browser on its page after a wrong password (BL-03).
 
@@ -270,11 +271,11 @@ Tear the lab down afterwards (`down -v`).
 Position mode, in an MCX Admin lab (client-e's slot becomes the position):
 
 ```
-python3 ../openmcx-server/tools/prepare-prearranged-test.py --directory <lab> --project m3 --admin \
+python3 ../openmcs-server/tools/prepare-prearranged-test.py --directory <lab> --project m3 --admin \
   --admin-image openmcx-admin:<tag> --token-ttl 60 --image openmcx:<tag> --client-image openmcx-client:<tag>
 python3 dispatcher/lab/prepare.py <lab> --position --image openmcx-dispatcher:m3
 <compose> -p m3 -f <lab>/compose.json up -d --wait
-python3 dispatcher/lab/position_scenario.py <lab> --project m3 --server ../openmcx-server     # DM-01..11
-python3 dispatcher/lab/browser_position.py prepare <lab> --project m3 --server ../openmcx-server
+python3 dispatcher/lab/position_scenario.py <lab> --project m3 --server ../openmcs-server     # DM-01..11
+python3 dispatcher/lab/browser_position.py prepare <lab> --project m3 --server ../openmcs-server
 docker run ... browser_position.py check /lab                                               # BP-01..07
 ```

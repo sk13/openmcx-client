@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Unit tests of src/client/core/client_rules.hpp: the rules of the MC client that need no client state.
@@ -27,6 +27,26 @@ void check(bool ok, const char *what) {
   if (ok) return;
   ++failures;
   std::fprintf(stderr, "FAILED: %s\n", what);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 annex F.1.2 (<user-requested-priority>, xs:nonNegativeInteger) and clauses 10.1.1.2.1.1 14) f), 17.2.2.2.1
+// 12) c) ii) and the like ("the user provided value"): the value of the "app-priority" command.
+void test_application_priority() {
+  using mcx::client_rules::application_priority;
+  check(application_priority("0") == 0u, "app-priority 0");
+  check(application_priority("15") == 15u, "app-priority 15");
+  check(application_priority("999999999") == 999999999u, "app-priority, nine digits");
+  check(!application_priority("none"), "app-priority none: no request");
+  for (const char *bad : {"", "-1", "+3", "1.5", "x", "1234567890", " 3"}) {
+    bool thrown = false;
+    try {
+      (void)application_priority(bad);
+    } catch (const std::invalid_argument &) {
+      thrown = true;
+    }
+    check(thrown, "app-priority: not a non-negative integer of at most nine digits, refused");
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -93,6 +113,30 @@ void test_token_renewal() {
   check(token_renewal_delay_s(3600, 300, 600) == 3300, "a configured lead");
   check(token_renewal_delay_s(500, 300, 600) == 250, "a configured halfway bound");
   check(token_renewal_delay_s(100, 300, 50) == 0, "a lead longer than the token renews at once");
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.4 and annex E.6.10: the client renews a CSK the server has not renewed 30 s before its
+// Expiry time (a quarter of a short key period), or past it; never one without Expiry time.
+void Clause_9_2_1_4_CskRenewalDue() {
+  using namespace mcx::client_rules;
+  check(!csk_renewal_due(0, 5000, 2592000), "a CSK without Expiry time is never renewed");
+  check(!csk_renewal_due(2000, 1969, 2592000), "not before the margin");
+  check(csk_renewal_due(2000, 1970, 2592000), "30 s before the Expiry time");
+  check(csk_renewal_due(2000, 2100, 2592000), "past the Expiry time");
+  check(!csk_renewal_due(2000, 1984, 60), "a 60 s key period: 15 s margin");
+  check(csk_renewal_due(2000, 1985, 60), "a 60 s key period: 15 s before");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the MCData CSK a renewed service authorisation
+// replaces opens received content until the server answers, and for the grace period after its 200 (OK).
+void Clause_9_2_1_2_ReplacedCskAccepted() {
+  using namespace mcx::client_rules;
+  check(replaced_csk_accepted(0, 5000), "accepted while the server has not answered");
+  check(replaced_csk_accepted(5000 + csk_replaced_grace_s, 5000), "accepted after the 200 (OK)");
+  check(replaced_csk_accepted(5000 + csk_replaced_grace_s, 5000 + csk_replaced_grace_s), "to the end of the grace");
+  check(!replaced_csk_accepted(5000 + csk_replaced_grace_s, 5001 + csk_replaced_grace_s), "not after the grace");
 }
 
 //------------------------------------------------------------------------------
@@ -297,6 +341,63 @@ void test_rtp_sequence() {
 }
 
 //------------------------------------------------------------------------------
+// media.reorder_ms: the speech received by unicast is decoded in order (RFC 3550 section 5.1), the frames lost are
+// replaced by silence, and a client behind a NAT keeps its bindings open (RFC 6263 sections 4.3 and 4.6).
+void test_rtp_reordering() {
+  using mcx::client_rules::rtp_frames_to_conceal;
+  mcx::client_rules::RtpReceiveWindow window;
+  // A network that swaps packets: 12 comes before 11, which is ahead of a gap and waits; 11 then is the next one.
+  window.keep(7, 10);
+  check(window.ahead(7, 12) == 2, "a packet ahead of a gap is held");
+  check(window.ahead(7, 11) == 1 && !window.late(7, 11) && !window.copy(7, 11), "the missing packet is the next one");
+  window.keep(7, 11);
+  check(window.ahead(7, 12) == 1, "the held packet follows the one that was missing");
+  window.keep(7, 12);
+  check(window.copy(7, 12) && window.copy(7, 11) && !window.late(7, 12), "a packet decoded is a copy when it comes again");
+  // A loss: 13 never comes, 14 is decoded once the wait is over; 13 after that is late, and is not decoded.
+  window.keep(7, 14);
+  check(window.late(7, 13) && !window.copy(7, 13), "a packet that comes after a newer one was decoded is late");
+  check(!window.late(8, 13) && !window.copy(8, 13), "another SSRC is neither late nor a copy");
+  check(!window.late(7, static_cast<std::uint16_t>(14 - 64)) && !window.copy(7, static_cast<std::uint16_t>(14 - 64)),
+        "a packet the window behind is not judged");
+  window.keep(9, 65535);
+  window.keep(9, 1);
+  check(window.late(9, 0) && window.copy(9, 65535), "late and copy wrap with the sequence number");
+
+  // Loss concealment: one 20 ms frame of silence for each packet lost.
+  // Each 20 ms frame is 320 units of the RTP timestamp (16 kHz).
+  check(rtp_frames_to_conceal(10, 11, 3200, 3520) == 0, "consecutive packets conceal nothing");
+  check(rtp_frames_to_conceal(10, 12, 3200, 3840) == 1, "one packet lost is one frame concealed");
+  check(rtp_frames_to_conceal(10, 15, 3200, 4800) == 4, "four packets lost are four frames concealed");
+  check(rtp_frames_to_conceal(65534, 1, 3200, 4160) == 2, "the gap wraps with the sequence number");
+  check(rtp_frames_to_conceal(10, 12, 0xffffff00, 0x00000180) == 1, "the gap wraps with the timestamp");
+  check(rtp_frames_to_conceal(12, 10, 3840, 3200) == 0 && rtp_frames_to_conceal(10, 10, 3200, 3200) == 0,
+        "an older packet or a copy conceals nothing");
+  check(rtp_frames_to_conceal(10, 61, 0, 51 * 320) == 50 && rtp_frames_to_conceal(10, 62, 0, 52 * 320) == 0,
+        "a gap longer than the limit is not concealed");
+  check(rtp_frames_to_conceal(10, 15, 3200, 3200 + 5 * 320 + 16000) == 0 &&
+            rtp_frames_to_conceal(10, 15, 3200, 3520) == 0,
+        "a gap whose timestamps are not one frame for each packet is not concealed");
+  // Packets 188 to 195 of a talk burst are lost and the sender's packets from 196 on arrive in one burst 1.09 s
+  // after 187, then wait for the missing ones (media.reorder_ms): 1.25 s between the two decoded packets, and still
+  // eight frames lost, whatever the time of arrival.
+  check(rtp_frames_to_conceal(337 + 187, 337 + 196, 187 * 320, 196 * 320) == 8,
+        "packets lost before a stall of the network are concealed when the next ones arrive late");
+
+  // RFC 6263 section 4.6: the RTP fixed header, version 2, a payload type the session did not negotiate.
+  const auto rtp = mcx::client_rules::rtp_keepalive(96, 0x01020304);
+  check(rtp.size() == 12 && rtp[0] == 0x80 && rtp[1] == 127 && rtp[8] == 1 && rtp[11] == 4,
+        "the RTP keepalive is a header with an unknown payload type");
+  check(mcx::client_rules::rtp_keepalive(127, 1)[1] == 126, "the keepalive's payload type is never the session's");
+  // RFC 6263 section 4.3 and RFC 3550 section 6.4.2: a receiver report without report blocks, one 32-bit word after
+  // the header (length 1).
+  const auto rtcp = mcx::client_rules::rtcp_keepalive(0x0a0b0c0d);
+  check(rtcp.size() == 8 && rtcp[0] == 0x80 && rtcp[1] == 201 && rtcp[2] == 0 && rtcp[3] == 1 && rtcp[4] == 0x0a &&
+            rtcp[7] == 0x0d,
+        "the RTCP keepalive is an empty receiver report");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.581 clauses 14.2.3, 14.2.6, 14.3.3, 14.4, 12.1.2.2, 6.2.4.3.2 and 6.2.5.3.3: the offered, negotiated and
 // requested MCVideo transmission and reception priorities.
 void test_mc_priorities() {
@@ -470,6 +571,60 @@ void test_call_key_group() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clauses 24.1, 24.2.2.1.1 (2xx step 3), 24.2.2.1.2 step 6, 24.2.7.2 and 9.2.2.2.1 3A) a) iv) A) with TS
+// 33.180 clause 8.4: the preconfigured group whose GMK protects the payloads of an MCData ad hoc group.
+void test_mcdata_adhoc_security() {
+  using mcx::client_rules::mcdata_adhoc_determines_first;
+  using mcx::client_rules::mcdata_adhoc_key_agreed;
+  using mcx::client_rules::mcdata_adhoc_key_group;
+  using mcx::client_rules::mcdata_payload_key_group;
+  const std::vector<std::string> configured{"sip:first@x", "sip:second@x"};
+  check(mcdata_adhoc_key_group("sip:told@x", configured) == "sip:told@x", "the group the ad hoc group was given");
+  check(mcdata_adhoc_key_group("", configured) == "sip:first@x", "a new ad hoc group: the first configured group");
+  check(mcdata_adhoc_key_group("", {}).empty(), "nothing configured, nothing told: in the clear");
+  check(mcdata_adhoc_key_group("", {"first", "sip:second@x"}) == "sip:second@x", "a configured group that is no URI");
+  check(mcdata_adhoc_key_group("told", {}).empty(), "a told group that is no SIP URI is none");
+  check(mcdata_adhoc_key_agreed("sip:first@x", "sip:first@x"), "the 2xx names the group the payload is under");
+  check(mcdata_adhoc_key_agreed("sip:first@x", " sip:first@x\n"), "white space around the element");
+  check(mcdata_adhoc_key_agreed("", ""), "a clear payload and no <preconfigured-group-id>");
+  check(!mcdata_adhoc_key_agreed("sip:first@x", ""), "protected, and the 2xx names no group: nothing is sent");
+  check(!mcdata_adhoc_key_agreed("sip:first@x", "sip:second@x"), "the 2xx names another group: nothing is sent");
+  check(!mcdata_adhoc_key_agreed("", "sip:first@x"), "a clear payload for a protected ad hoc group: nothing is sent");
+  check(mcdata_adhoc_determines_first(true, true, "sip:b@x,sip:c@x"), "users: the determination comes first");
+  check(mcdata_adhoc_determines_first(true, true, "criteria=member:sip:g@x"), "criteria: the determination first");
+  check(!mcdata_adhoc_determines_first(true, true, "group=sip:adhoc-1@x"), "an ad hoc group identity: sent at once");
+  check(!mcdata_adhoc_determines_first(false, true, "sip:b@x"), "no payload protection: no determination");
+  check(!mcdata_adhoc_determines_first(true, false, "sip:b@x"), "no preconfigured group configured: none either");
+  check(mcdata_payload_key_group("sip:adhoc-1@x", "sip:first@x") == "sip:first@x", "an ad hoc group's key group");
+  check(mcdata_payload_key_group("sip:group@x", "") == "sip:group@x", "a group's own GMK");
+  check(mcdata_payload_key_group("sip:group@x", "bogus") == "sip:group@x", "no SIP URI named: the group's own GMK");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clauses 22.2.2.1.1 (2xx step 3), 22.2.2.1.2 step 8 and 22.1 with TS 33.180 clause 5.7: the preconfigured
+// group keying a protected MCVideo ad hoc group call, and the groups subscribed to for it from the start.
+void test_adhoc_security() {
+  using mcx::client_rules::adhoc_key_group;
+  using mcx::client_rules::mcvideo_adhoc_security_groups;
+  check(adhoc_key_group("sip:adhoc-security@x", "") == "sip:adhoc-security@x",
+        "TS 24.281 22.2.2.1.1 p3 3): the security information of the received preconfigured group");
+  check(adhoc_key_group(" sip:adhoc-security@x\n", "") == "sip:adhoc-security@x", "surrounding white space dropped");
+  check(adhoc_key_group("sip:new@x", "sip:old@x") == "sip:new@x", "a newly received group replaces the kept one");
+  check(adhoc_key_group("", "sip:old@x") == "sip:old@x", "a re-INVITE without the element keeps the call's group");
+  check(adhoc_key_group("", "").empty(), "no <preconfigured-group-id>: not keyable (488, or the call ends)");
+  check(adhoc_key_group("adhoc-security", "").empty(), "a <preconfigured-group-id> that is no SIP URI: not keyable");
+  check(adhoc_key_group("sips:s@x", "") == "sips:s@x", "a SIPS URI");
+  using Groups = std::optional<std::vector<std::string>>;
+  check(mcvideo_adhoc_security_groups(Groups{{"sip:v@x"}}, Groups{{"sip:p@x"}}) == std::vector<std::string>{"sip:v@x"},
+        "mcvideo.adhoc_security_groups first");
+  check(mcvideo_adhoc_security_groups(Groups{std::vector<std::string>{}}, Groups{{"sip:p@x"}}).empty(),
+        "an empty mcvideo.adhoc_security_groups subscribes to none");
+  check(mcvideo_adhoc_security_groups(std::nullopt, Groups{{"sip:p@x"}}) == std::vector<std::string>{"sip:p@x"},
+        "without it, mcptt.adhoc_security_groups");
+  check(mcvideo_adhoc_security_groups(std::nullopt, std::nullopt).empty(), "neither configured: none");
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 annex E.6.10: an MCData PCK context ends at the earlier of the local lifetime and the PCK's own Expiry
 // time (0: none); with an Expiry time 1 s ahead it is usable now and gone at that time (expire_data_keys drops a
 // context once its end is reached).
@@ -588,6 +743,21 @@ void test_reg_event_rules() {
   check(!own_reg_contact("sip:client-c@client-d:5060", "new-call", self, "new-call"),
         "another address is not this client's whatever its callid");
 
+  // RFC 3680 section 5.1: the binding's state from before the current REGISTER under the same Call-ID (BR-04: the
+  // first NOTIFY after log-on still lists the binding the log-off removed, cseq 2, the registration's CSeq being 6).
+  using mcx::client_rules::stale_reg_contact;
+  check(stale_reg_contact("call", 2, "call", 6), "a lower cseq under the same Call-ID is stale");
+  check(!stale_reg_contact("call", 6, "call", 6), "the current registration's cseq is not stale");
+  check(!stale_reg_contact("call", 7, "call", 6), "a later cseq (a network deregistration) is not stale");
+  check(!stale_reg_contact("other", 2, "call", 6), "CSeq numbers of another Call-ID do not compare");
+  check(!stale_reg_contact("", 2, "call", 6), "without callid the cseq does not compare");
+  check(!stale_reg_contact("call", std::nullopt, "call", 6), "without cseq nothing is stale");
+  check(!stale_reg_contact("call", 2, "call", 0), "before a registration's CSeq is known nothing is stale");
+  using mcx::client_rules::cseq_number;
+  check(cseq_number("6 REGISTER") == 6 && cseq_number(" 28845 REGISTER") == 28845, "CSeq sequence number");
+  check(cseq_number("") == 0 && cseq_number("REGISTER") == 0 && cseq_number("12x REGISTER") == 0,
+        "no sequence number in a malformed CSeq");
+
   // RFC 6665 section 4.1.3: a reg NOTIFY on a dialog other than the current subscription's is answered 481.
   using mcx::client_rules::classify_reg_notify;
   using mcx::client_rules::RegNotify;
@@ -620,10 +790,318 @@ static void test_sds_payloads() {
   check(hex_text(location_payload("-45,-90")) == "c00000c00000", "45 S 90 W");
 }
 
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 18.3.2.1 step 9, 9.2.5.2.1.1, 9.2.5.4.1.2 and 18.3.1.1: the MCData-Info and SDP parts of a
+// pre-established session.
+void test_pre_established_parts() {
+  using mcx::client_rules::mcdata_communication_state;
+  using mcx::client_rules::mcdata_info_with_any_ext;
+  const std::string bare = "<mcdatainfo><mcdata-Params><request-type>x</request-type></mcdata-Params></mcdatainfo>";
+  const auto added = mcdata_info_with_any_ext(bare, "<pre-established-session-ind>true</pre-established-session-ind>");
+  check(added == "<mcdatainfo><mcdata-Params><request-type>x</request-type><anyExt><pre-established-session-ind>true"
+                 "</pre-established-session-ind></anyExt></mcdata-Params></mcdatainfo>",
+        "anyExt added to mcdata-Params");
+  const auto again = mcdata_info_with_any_ext(added, "<a>1</a>");
+  check(again.find("</pre-established-session-ind><a>1</a></anyExt>") != std::string::npos, "into the existing anyExt");
+  bool threw = false;
+  try {
+    (void)mcdata_info_with_any_ext("<mcdatainfo/>", "<a/>");
+  } catch (const std::invalid_argument &) {
+    threw = true;
+  }
+  check(threw, "no mcdata-Params refused");
+  const std::string trimmed = "<anyExt><mcdata-communication-state> establish-success </mcdata-communication-state>";
+  check(mcdata_communication_state(trimmed) == "establish-success", "communication state read, trimmed");
+  check(mcdata_communication_state("<m:mcdata-communication-state>terminate request</m:mcdata-communication-state>") ==
+            "terminate-request",
+        "TS 37.579-7 spelling read as terminate-request");
+  check(mcdata_communication_state("<anyExt/>").empty(), "no communication state");
+  const auto ice = mcx::client_rules::msrp_ice_attributes("uf", "pw", "10.0.0.1", 4000);
+  check(ice == "a=ice-ufrag:uf\r\na=ice-pwd:pw\r\na=candidate:1 1 TCP 2124414975 10.0.0.1 4000 typ host tcptype "
+               "passive\r\n",
+        "ICE attributes of the MSRP listener");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 6.2.8.1.16, 9.2.5.2.1.1 (re-INVITE 3)), 6.2.8.1.17 and 6.2.8.1.18: the priority states of a
+// communication over a pre-established session, granted and released.
+void test_pre_priority_states() {
+  using mcx::client_rules::McdataPriorityStates;
+  using mcx::client_rules::pre_group_priority_granted;
+  using mcx::client_rules::pre_private_priority_granted;
+  using mcx::client_rules::priority_released;
+  // an emergency group request with an alert: MDEGC 2, MDEG 4, MDEA 2
+  McdataPriorityStates requested{4, 2, 2, 1, 1, 1, 1};
+  auto s = pre_group_priority_granted(requested, std::nullopt, std::nullopt, std::nullopt);
+  check(s.mdeg == 2 && s.mdegc == 3 && s.mdea == 3, "6.2.8.1.16 1)a), 1)b)i): no indications grant the emergency");
+  s = pre_group_priority_granted(requested, true, std::nullopt, false);
+  check(s.mdeg == 2 && s.mdegc == 3 && s.mdea == 1, "6.2.8.1.16 1)b)ii): <alert-ind> false: MDEA 1");
+  s = pre_group_priority_granted(requested, false, std::nullopt, std::nullopt);
+  check(s.mdeg == 4 && s.mdegc == 2, "6.2.8.1.16 1)a): <emergency-ind> false grants nothing");
+  s = pre_group_priority_granted(requested, true, false, std::nullopt);
+  check(s.mdeg == 4 && s.mdegc == 2, "6.2.8.1.16 1)a): an <imminentperil-ind> present grants nothing");
+  // an imminent peril group request: MDIGC 2, MDIG 4
+  const McdataPriorityStates imminent{1, 1, 1, 4, 2, 1, 1};
+  s = pre_group_priority_granted(imminent, std::nullopt, std::nullopt, std::nullopt);
+  check(s.mdig == 2 && s.mdigc == 3 && s.mdeg == 1, "6.2.8.1.16 2)a): MDIG 2, MDIGC 3");
+  s = pre_group_priority_granted(imminent, std::nullopt, true, std::nullopt);
+  check(s.mdig == 2 && s.mdigc == 3, "6.2.8.1.16 2)a): <imminentperil-ind> true");
+  s = pre_group_priority_granted(imminent, true, false, std::nullopt);
+  check(s.mdeg == 2 && s.mdigc == 1 && s.mdig == 1, "6.2.8.1.16 2)b): at the group's emergency level");
+  // one-to-one: MDEPC 2, MDEPP 3
+  const McdataPriorityStates priv{1, 1, 1, 1, 1, 2, 3};
+  s = pre_private_priority_granted(priv);
+  check(s.mdepc == 3 && s.mdepp == 2, "9.2.5.2.1.1 3)a): MDEPP 2, MDEPC 3");
+  check(pre_private_priority_granted({}).mdepc == 1, "9.2.5.2.1.1 3)a): no request, no grant");
+  // released while still being established
+  s = priority_released(requested);
+  check(s.mdegc == 1 && s.mdeg == 1 && s.mdea == 1, "6.2.8.1.17 1): MDEGC 1, MDEG 1, MDEA 1");
+  s = priority_released(imminent);
+  check(s.mdigc == 1 && s.mdig == 1, "6.2.8.1.17 2): MDIGC 1, MDIG 1");
+  s = priority_released(priv);
+  check(s.mdepc == 1 && s.mdepp == 1, "6.2.8.1.18 1): MDEPC 1, MDEPP 1");
+  // released once granted: the group's in-progress state stays
+  s = priority_released(pre_group_priority_granted(requested, true, std::nullopt, true));
+  check(s.mdeg == 2 && s.mdegc == 1 && s.mdea == 3, "a granted emergency: MDEG 2 and the alert kept");
+  s = priority_released(pre_group_priority_granted(imminent, std::nullopt, true, std::nullopt));
+  check(s.mdig == 2 && s.mdigc == 1, "a granted imminent peril: MDIG 2 kept");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 13.2.4.5.2.2 3)a) and 4): the <mcdata-controller-psi> of an FD HTTP TERMINATION message.
+void test_extension_controller_psi() {
+  using mcx::client_rules::extension_controller_psi;
+  const std::string psi = "sip:mcdata-server@example.org";
+  const std::string controller = "sip:mcdata-controller@example.org";
+  check(extension_controller_psi(true, controller, psi) == controller,
+        "13.2.4.5.2.2 3)a): the PSI stored from the intent to release wins");
+  check(extension_controller_psi(true, "", psi) == psi,
+        "13.2.4.5.2.2 3)a), 4): none stored, the MCData PSI the MESSAGE goes to");
+  check(extension_controller_psi(false, controller, psi).empty(), "a release or cancel carries no controller PSI");
+  check(extension_controller_psi(false, "", psi).empty(), "a release without a stored PSI carries none either");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 annex G.5 with clauses 12.1.1.3 1), 2) b) and 10.1.1.2.1.1 1), 2): the client's own emergency alert, and
+// whether a group call is an emergency group call.
+void test_own_alert() {
+  using mcx::client_rules::group_call_emergency;
+  using mcx::client_rules::own_alert_after_notice;
+  const std::string me = "sip:alice.mcptt@example.org", other = "sip:bob.mcptt@example.org";
+  // a notice of an alert in this user's name (another client of the user, or kept by the server, clause 12.1.3.4)
+  check(!own_alert_after_notice(false, true, std::nullopt, me, me), "12.1.1.3 1): a notice in our name is only shown");
+  check(!own_alert_after_notice(false, true, true, me, me), "12.1.1.3 1), 3): nor with <emergency-ind> true");
+  check(own_alert_after_notice(true, true, std::nullopt, other, me), "another user's alert leaves ours");
+  check(!own_alert_after_notice(true, false, std::nullopt, me, me), "12.1.1.3 2) b): our alert cancelled: MEA 1");
+  check(own_alert_after_notice(true, false, std::nullopt, other, me), "another user's alert cancelled leaves ours");
+  check(own_alert_after_notice(true, false, true, me, me), "<alert-ind> false with <emergency-ind> true: kept");
+  check(own_alert_after_notice(true, std::nullopt, false, me, me), "no <alert-ind>: kept");
+  // 10.1.1.2.1.1 1): requested, or the MCPTT emergency state set by our own outstanding alert; else 2) imminent peril
+  check(group_call_emergency(true, false, false) && group_call_emergency(true, true, false), "requested emergency");
+  check(group_call_emergency(false, false, true), "10.1.1.2.1.1 1): our own alert outstanding: emergency");
+  check(!group_call_emergency(false, false, false), "10.1.1.2.1.1 2): no own alert: imminent peril or normal call");
+  check(!group_call_emergency(false, true, true), "a chat join stays as requested");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 12.1.1.3 2) b) with annex G.1 / G.5: the user's own alert cancelled by an authorised user, another
+// user's alert cancelled, and the receipt of the user's own cancel (clause 12.1.1.2 1)).
+void test_alert_notice_effect() {
+  using mcx::client_rules::alert_notice_effect;
+  const std::string me = "sip:alice.mcptt@example.org", other = "sip:bob.mcptt@example.org",
+                    dispatcher = "sip:dispatch.mcptt@example.org";
+  // our alert (MEA 3) cancelled by the dispatcher: <alert-ind> false, <originated-by> us, from the dispatcher
+  auto e = alert_notice_effect(true, false, std::nullopt, false, me, dispatcher, me);
+  check(!e.own_alert && e.clear_emergency && e.cancelled_by_other,
+        "12.1.1.3 2) b), G.1: authorised cancel of our alert: MEA 1, MCPTT emergency state cleared, user told");
+  e = alert_notice_effect(true, false, false, false, me, dispatcher, me);
+  check(!e.own_alert && e.clear_emergency && e.cancelled_by_other, "2) b) with <emergency-ind> false (2) c))");
+  e = alert_notice_effect(true, false, true, false, me, dispatcher, me);
+  check(!e.own_alert && e.clear_emergency && e.cancelled_by_other, "2) b) whatever <emergency-ind> says");
+  // no alert of ours outstanding: nothing to clear (the MCPTT emergency state is not the alert's)
+  e = alert_notice_effect(false, false, std::nullopt, false, me, dispatcher, me);
+  check(!e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "no own alert: the emergency state stays");
+  // another user's alert cancelled: ours and our emergency state stay
+  e = alert_notice_effect(true, false, std::nullopt, false, other, dispatcher, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "another user's alert cancelled: ours kept");
+  e = alert_notice_effect(true, false, false, false, other, dispatcher, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "... also with <emergency-ind> false");
+  e = alert_notice_effect(true, false, std::nullopt, false, "", other, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "... without <originated-by> (originator B)");
+  // the receipt of our own cancel (12.1.1.2 1)): MEA 1 and the MCPTT emergency state cleared; not a third party's
+  e = alert_notice_effect(true, false, std::nullopt, true, "", me, me);
+  check(!e.own_alert && e.clear_emergency && !e.cancelled_by_other, "12.1.1.2 1) a), b): our own cancel");
+  e = alert_notice_effect(true, false, std::nullopt, true, me, me, me);
+  check(!e.own_alert && e.clear_emergency && !e.cancelled_by_other, "... naming ourselves in <originated-by>");
+  // notices of alerts in progress never touch our state (P.3.5)
+  e = alert_notice_effect(false, true, std::nullopt, false, "", me, me);
+  check(!e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "12.1.1.3 1): a notice in our name only shown");
+  e = alert_notice_effect(true, true, std::nullopt, false, "", other, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "another user's alert leaves ours");
+  e = alert_notice_effect(true, std::nullopt, false, false, "", other, me);
+  check(e.own_alert && !e.clear_emergency && !e.cancelled_by_other, "no <alert-ind>: kept");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.6.2.2.4: a SIP INFO request with a <release-reason> in the pre-established session's dialog.
+void test_ambient_release_info() {
+  using mcx::client_rules::ambient_release_info;
+  const std::string reason = "call-request-for-listened-to-client";
+  check(!ambient_release_info("", reason, "listening"), "11.1.6.2.2.4: an INFO without the g.3gpp.mcptt-info package");
+  check(!ambient_release_info("g.3gpp.mcvideo-info", reason, "listening"), "11.1.6.2.2.4: another Info-Package");
+  check(!ambient_release_info("g.3gpp.mcptt-info", "", "listening"), "11.1.6.2.2.4: no <release-reason>");
+  const auto listening = ambient_release_info("g.3gpp.mcptt-info", reason, "listening");
+  check(listening && listening->status == 200, "11.1.6.2.2.4 3): 200 (OK) to the listening user's INFO");
+  check(listening && listening->indicate, "11.1.6.2.2.4 2): the listening user is told the call is being terminated");
+  check(listening && listening->keep_reason, "11.1.6.2.2.4 4): the reason kept for clause 11.1.6.2.2.5");
+  const auto listened_to = ambient_release_info("g.3gpp.mcptt-info", reason, "listened-to");
+  check(listened_to && listened_to->status == 200, "11.1.6.2.2.4 3): 200 (OK) to the listened-to user's INFO");
+  check(
+      listened_to && !listened_to->indicate,
+      "TS 24.379 11.1.6.2.2.4 p1 1): the listened-to user's INFO with a <release-reason>: no indication that the call "
+      "is being terminated");
+  check(listened_to && listened_to->keep_reason, "11.1.6.2.2.4 4): the listened-to user's reason kept");
+  const auto no_call = ambient_release_info("g.3gpp.mcptt-info", "administrator-action", "");
+  check(no_call && no_call->status == 200 && !no_call->indicate && !no_call->keep_reason,
+        "11.1.6.2.2.4 3): 200 (OK) without an ambient call over the session, nothing else");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 6.2.8.1.21 to 6.2.8.1.27: the priority ad hoc group call states (annex G.14 to G.18).
+void test_adhoc_priority_states() {
+  using mcx::client_rules::AdhocPriorityStates;
+  using namespace mcx::client_rules;
+  const auto emergency = adhoc_priority_requested({}, "emergency");
+  check(emergency.meagc == 2 && emergency.meag == 4, "6.2.8.1.21 3), 4): MEAGC 2, MEAG 4");
+  const auto imminent = adhoc_priority_requested({}, "imminent");
+  check(imminent.miagc == 2 && imminent.miag == 4, "6.2.8.1.25 1)b), c): MIAGC 2, MIAG 4");
+  check(adhoc_priority_requested({1, 2, 1, 1}, "imminent").miagc == 1,
+        "6.2.8.1.25 1): not in MEAG 1 (the group in an emergency): no imminent peril request");
+  check(adhoc_priority_requested({}, "normal") == AdhocPriorityStates{}, "a normal call leaves the states");
+  // 6.2.8.1.26: the re-INVITE in the pre-established session
+  auto s = adhoc_pre_priority_reinvite(emergency, std::nullopt, std::nullopt);
+  check(s.meag == 2 && s.meagc == 3, "6.2.8.1.26 1)a)i), ii): no indications: MEAG 2, MEAGC 3");
+  s = adhoc_pre_priority_reinvite(emergency, true, std::nullopt);
+  check(s.meag == 2 && s.meagc == 3, "6.2.8.1.26 1)a): <adhoc-emergency-ind> \"true\": MEAG 2, MEAGC 3");
+  s = adhoc_pre_priority_reinvite(emergency, false, std::nullopt);
+  check(s == emergency, "6.2.8.1.26 1)a): <adhoc-emergency-ind> \"false\" grants nothing");
+  s = adhoc_pre_priority_reinvite(emergency, true, false);
+  check(s == emergency, "6.2.8.1.26 1)a): an <imminentperil-ind> present grants nothing");
+  s = adhoc_pre_priority_reinvite(imminent, std::nullopt, std::nullopt);
+  check(s.miagc == 3 && s.miag == 2, "6.2.8.1.26 2)a)i), ii): no <imminentperil-ind>: MIAGC 3, MIAG 2");
+  s = adhoc_pre_priority_reinvite(imminent, std::nullopt, true);
+  check(s.miagc == 3 && s.miag == 2, "6.2.8.1.26 2)a): <imminentperil-ind> \"true\": MIAGC 3, MIAG 2");
+  s = adhoc_pre_priority_reinvite(imminent, true, false);
+  check(s.meag == 2 && s.miagc == 1 && s.miag == 1,
+        "6.2.8.1.26 2)b): <imminentperil-ind> \"false\", <adhoc-emergency-ind> \"true\": MEAG 2 (denied: MIAGC 1)");
+  check(adhoc_pre_priority_reinvite({}, true, true) == AdhocPriorityStates{},
+        "6.2.8.1.26: no request outstanding, no change");
+  // 6.2.8.1.22 (on demand) and 6.2.8.1.23
+  s = adhoc_priority_granted(emergency);
+  check(s.meag == 2 && s.meagc == 3 && s.miagc == 1 && s.miag == 1, "6.2.8.1.22 1)a) to c)");
+  s = adhoc_priority_granted(imminent);
+  check(s.miagc == 3 && s.miag == 2, "6.2.8.1.22 2)a), b)");
+  check(adhoc_priority_refused(emergency) == AdhocPriorityStates{}, "6.2.8.1.23 1)a), b): MEAGC 1, MEAG 1");
+  check(adhoc_priority_refused(imminent) == AdhocPriorityStates{}, "6.2.8.1.23 2)a), b): MIAG 1, MIAGC 1");
+  // 6.2.8.1.27
+  check(adhoc_priority_released(emergency) == AdhocPriorityStates{}, "6.2.8.1.27 1)a), b)");
+  check(adhoc_priority_released(imminent) == AdhocPriorityStates{}, "6.2.8.1.27 2)a), b)");
+  check(adhoc_priority_released(adhoc_pre_priority_reinvite(emergency, std::nullopt, std::nullopt)) ==
+            AdhocPriorityStates{},
+        "6.2.8.1.27 3)a), b): a granted emergency call: MEAG 1, MEAGC 1");
+  check(adhoc_priority_released(adhoc_pre_priority_reinvite(imminent, std::nullopt, std::nullopt)) ==
+            AdhocPriorityStates{},
+        "6.2.8.1.27 4)a), b): a granted imminent peril call: MIAG 1, MIAGC 1");
+  check(meagc_name(3) == "MEAGC 3: emergency-call-granted" && miag_name(4) == "MIAG 4: confirm-pending",
+        "annex G.14, G.18: the state names");
+  // 17.2.2.2.1 first paragraph
+  check(!adhoc_service_allows(std::nullopt, "service-config"), "17.2.2.2.1: no service configuration read: not allowed");
+  check(!adhoc_service_allows(false, "service-config"), "17.2.2.2.1: <allow-adhoc-group-call-support> absent or false");
+  check(adhoc_service_allows(true, "service-config"), "17.2.2.2.1: <allow-adhoc-group-call-support> \"true\"");
+  check(adhoc_service_allows(false, "assume"), "mcptt.adhoc_support \"assume\" (lab aid)");
+  // 17.2.2.2.1 2xx steps 1, 2 with 17.3.2.2.1 2xx steps 1 to 3: the Connect before the REFER's 2xx (as the
+  // participating function sends them) and the other way round: the security check once, on the second arrival.
+  AdhocPreSessionSetup connect_first;
+  check(!adhoc_setup_connected(connect_first), "17.3.2.2.1: the Connect first: the check waits for the 2xx");
+  check(adhoc_setup_answered(connect_first), "17.2.2.2.1 2xx step 2: the 2xx after the Connect: check now");
+  check(!adhoc_setup_answered(connect_first) && !adhoc_setup_connected(connect_first), "checked once");
+  AdhocPreSessionSetup answer_first;
+  check(!adhoc_setup_answered(answer_first), "the 2xx first: the check waits for the Connect");
+  check(adhoc_setup_connected(answer_first), "the Connect after the 2xx: check now");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 21.2.2.1 and 21.2.18.1 (OMA NMS clauses 6.8 and 6.14.3): the SelectionCriteria of a message store
+// search and the query of a folder's content.
+static void test_store_search() {
+  using mcx::client_rules::store_folder_query;
+  using mcx::client_rules::store_search;
+  auto search = store_search({"From=sip:a@mcx.test", "flag=\\Seen", "noflag=\\Flagged"});
+  check(search.logical == "And" && search.criteria.size() == 3 && search.sort.empty() && !search.max_entries,
+        "three criteria, And by default");
+  check(search.criteria[0].type == "Attribute" && search.criteria[0].name == "From" &&
+            search.criteria[0].value == "sip:a@mcx.test",
+        "an attribute criterion");
+  check(search.criteria[1].type == "Flag" && search.criteria[1].name == "\\Seen" && search.criteria[1].value == "true",
+        "a flag that is set: its name, value true");
+  check(search.criteria[2].type == "Flag" && search.criteria[2].name == "\\Flagged" &&
+            search.criteria[2].value == "false",
+        "a flag that is not set: value false");
+  search = store_search({"since=2026-01-01T00:00:00Z", "before=2026-02-01T00:00:00Z", "or", "word=squad", "text=rep",
+                         "file=plan.txt"});
+  check(search.logical == "Or" && search.criteria.size() == 4 && search.criteria[0].type == "WholeWord" &&
+            search.criteria[1].type == "AllTextAttributes" && search.criteria[2].type == "FileName" &&
+            search.criteria[3].type == "Date" &&
+            search.criteria[3].value == "minDate=2026-01-01T00:00:00Z&maxDate=2026-02-01T00:00:00Z",
+        "a date range is one Date criterion");
+  check(store_search({"before=2026-02-01T00:00:00Z"}).criteria[0].value == "maxDate=2026-02-01T00:00:00Z" &&
+            store_search({"since=2026-01-01T00:00:00Z"}).criteria[0].value == "minDate=2026-01-01T00:00:00Z",
+        "minDate or maxDate alone");
+  search = store_search({"not", "scope=f1", "flat", "sort=date", "sort=From:asc", "sort=urn:x:desc", "max=2",
+                         "cursor=s2"});
+  check(search.logical == "Not" && search.criteria.empty() && search.scope == "f1" && search.non_recursive &&
+            search.max_entries == 2 && search.cursor == "s2",
+        "operator, scope, batch");
+  check(search.sort.size() == 3 && search.sort[0].type == "Date" && search.sort[0].order == "Descending" &&
+            search.sort[1].type == "Attribute" && search.sort[1].name == "From" && search.sort[1].order == "Ascending" &&
+            search.sort[2].name == "urn:x" && search.sort[2].order == "Descending",
+        "sort criteria, descending by default");
+  for (const auto *bad : {"Seen", "=x", "max=two", "sort="}) {
+    bool refused = false;
+    try {
+      (void)store_search({bad});
+    } catch (const std::invalid_argument &) {
+      refused = true;
+    }
+    check(refused, bad);
+  }
+  check(store_folder_query({}) == "?listFilter=All&path=Yes", "a folder's content: everything, with its path");
+  check(store_folder_query({"objects", "max=2", "cursor=3"}, "3") ==
+            "?listFilter=Objects&path=Yes&maxEntries=2&fromCursor=3",
+        "a batch of a folder's objects");
+  check(store_folder_query({"subfolders", "counts"}).starts_with("?listFilter=Subfolders&path=Yes&attrFilter=MsgCount&"),
+        "the computed attributes");
+  bool refused = false;
+  try {
+    (void)store_folder_query({"everything"});
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  check(refused, "an unknown folder word");
+}
+
 int main() {
+  test_store_search();
+  Clause_9_2_1_4_CskRenewalDue();
+  Clause_9_2_1_2_ReplacedCskAccepted();
+  test_application_priority();
+  test_alert_notice_effect();
+  test_own_alert();
   test_call_floor_ssrcs();
   test_floor_multiplexing();
   test_call_key_group();
+  test_adhoc_security();
+  test_mcdata_adhoc_security();
   test_data_pck_end();
   test_notifiers();
   test_has_warning();
@@ -635,6 +1113,7 @@ int main() {
   test_profile_groups();
   test_floor_and_audio();
   test_rtp_sequence();
+  test_rtp_reordering();
   test_authorization_retry();
   test_alias_outcome();
   test_counts_as_affiliated();
@@ -644,6 +1123,11 @@ int main() {
   test_reg_event_rules();
   test_mc_priorities();
   test_sds_payloads();
+  test_pre_established_parts();
+  test_pre_priority_states();
+  test_adhoc_priority_states();
+  test_ambient_release_info();
+  test_extension_controller_psi();
   if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
   return failures ? 1 : 0;
 }

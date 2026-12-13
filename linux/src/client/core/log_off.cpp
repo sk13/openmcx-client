@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Log-off from the MC services and log-on again (commands "log-off" and "log-on").
@@ -76,7 +76,7 @@ void Client::end_service_subscriptions(bool send) {
     }
     sip_.request_in_dialog(dialog, "SUBSCRIBE", "", "",
                            {{"Event", event_name},
-                            {"Accept", event_name == "xcap-diff" ? "application/xcap-diff+xml"
+                            {"Accept", std::string_view(event_name) == "xcap-diff" ? "application/xcap-diff+xml"
                                                                   : "application/pidf+xml"},
                             {"Expires", "0"},
                             {"P-Preferred-Service", icsi}});
@@ -96,6 +96,7 @@ void Client::end_service_subscriptions(bool send) {
   }
   extra_key_subscriptions_.clear();
   extra_key_refresh_at_.clear();
+  broadcast_key_groups_.clear(); // asked for again by the next invitation on each
   end(mcvideo_key_subscription_, "xcap-diff", mcvideo_service.icsi);
   for (auto &[key_group, dialog] : mcvideo_extra_key_subscriptions_) end(dialog, "xcap-diff", mcvideo_service.icsi);
   mcvideo_extra_key_subscriptions_.clear();
@@ -103,6 +104,12 @@ void Client::end_service_subscriptions(bool send) {
   mcvideo_wanted_key_groups_.clear();
   mcvideo_left_selected_ = false;
   mcvideo_alias_area_inside_.clear();
+  mcptt_rule_area_inside_.clear();
+  area_left_groups_.clear();
+  rule_affiliated_groups_.clear();
+  mcdata_rule_area_inside_.clear();
+  mcdata_rule_affiliated_groups_.clear();
+  mcdata_aliases_by_location_.clear();
   mcvideo_aliases_by_location_.clear();
   mcvideo_group_keys_.clear();
   mcvideo_key_wait_.reset();
@@ -156,10 +163,13 @@ void Client::drop_service_state() {
   protection_ = ProtectedCall{};
   mcvideo_protection_ = ProtectedCall(true);
   csk_.reset();
+  csk_replaced_.reset();
   csk_upload_.clear();
   mcvideo_csk_.reset();
+  mcvideo_csk_replaced_.reset();
   mcvideo_csk_upload_.clear();
   mcdata_csk_.reset();
+  mcdata_csk_replaced_.reset();
   mcdata_csk_upload_.clear();
   mcdata_csk_accepted_ = false;
   private_keys_.clear();

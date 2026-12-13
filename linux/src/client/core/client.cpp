@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The MC client: construction, start-up (profiles, group document, keys, SIP registration), the run loop, the
@@ -43,6 +43,7 @@ void Client::tick() {
   if (mcvideo_enabled()) mcvideo_tick(now);
   // RFC 6665 section 4.1.2.2: the GKTP subscriptions are refreshed in their dialogs before they expire.
   if (keys_ && key_refresh_at_ && std::time(nullptr) >= key_refresh_at_) refresh_key_subscription(false);
+  if (call_key_wait_) call_key_wait_done({}, false); // past its deadline only
   if (keys_)
     for (const auto &[dialog, at] : std::map(extra_key_refresh_at_))
       if (at && std::time(nullptr) >= at) refresh_extra_key_subscription(dialog);
@@ -52,6 +53,7 @@ void Client::tick() {
     for (const auto &[dialog, at] : std::map(mcvideo_extra_key_refresh_at_))
       if (at && std::time(nullptr) >= at) mcvideo_refresh_extra_key_subscription(dialog);
   configuration_subscription_tick();
+  csk_renewal_tick();
   status_["protected_media"] = protected_media();
   status_["protected_floor"] = protected_floor();
   status_["protected_ready"] =
@@ -87,6 +89,7 @@ void Client::tick() {
   if (remote_ && !no_floor()) floor_participant_tick(now);
   speech_capture_tick(now);
   if (!held_rtp_.empty()) release_held_rtp(now);
+  nat_keepalive_tick(now);
   if (talking_ && remote_ && now >= next_audio_) {
     if (live_talk_)
       live_speech_tick(now);
@@ -133,10 +136,7 @@ void Client::floor_participant_tick(std::uint64_t now) {
       status_["floor_owner"] = "";
     }
     mix_talkers(true);
-    if (status_.value("media_rendering", false)) {
-      status_["media_rendering"] = false;
-      event("media_rendering", {{"on", false}});
-    }
+    media_rendering_ended();
   }
   const auto state = floor_timers_.state();
   if (state == FloorParticipantState::NoPermission || state == FloorParticipantState::PendingRelease) {
@@ -235,6 +235,29 @@ void keylog_csk(const std::optional<keying::KeyMessage> &csk, const std::string 
 } // namespace
 
 //------------------------------------------------------------------------------
+// Lab use only, like MCX_CSK_KEYLOGFILE and SSLKEYLOGFILE: with the environment variable MCX_PCK_KEYLOGFILE set, each
+// PCK the client binds (an MCVideo private call's, generated as the initiator or opened from the caller's I_MESSAGE;
+// an MCData one-to-one PCK, made for a peer or accepted from one, TS 24.282 clause 6.6.3.2) is appended to that file as
+// "PCK <MC service ID> <PCK-ID> <hex PCK> <hex RAND>", the line format of a test system's media key log, so that it can
+// authenticate and decrypt the SRTP media (TS 33.180 clause 7.4.1) or the MCData Protected Payloads (clause 8.5.4)
+// between two real clients. Nothing is written without the variable.
+void keylog_pck(const keying::KeyMessage &key, const std::string &user) {
+  const char *file = std::getenv("MCX_PCK_KEYLOGFILE");
+  if (!file || !*file) return;
+  static const char *digits = "0123456789abcdef";
+  auto hex = [](const auto &bytes) {
+    std::string out;
+    for (const auto byte : bytes) {
+      out += digits[static_cast<std::uint8_t>(byte) >> 4];
+      out += digits[static_cast<std::uint8_t>(byte) & 15];
+    }
+    return out;
+  };
+  std::ofstream log(file, std::ios::app);
+  log << "PCK " << user << ' ' << key.csb_id << ' ' << hex(key.key) << ' ' << hex(key.random) << '\n';
+}
+
+//------------------------------------------------------------------------------
 // Helper: the status file (every 200 ms): the floor state, priorities, call, services, registration and
 // authorisation, then the MCData and MCVideo parts; the received audio is saved with it.
 void Client::save_status(std::uint64_t now) {
@@ -269,7 +292,12 @@ void Client::save_status(std::uint64_t now) {
   status_["private_alert_state"] = mpea_name(mpea_);
   status_["private_alerts"] = private_alerts_;
   status_["adhoc_priority"] = adhoc_priority_;
+  status_["adhoc_priority_states"] = {{"meagc", client_rules::meagc_name(adhoc_states_.meagc)},
+                                      {"meag", client_rules::meag_name(adhoc_states_.meag)},
+                                      {"miagc", client_rules::miagc_name(adhoc_states_.miagc)},
+                                      {"miag", client_rules::miag_name(adhoc_states_.miag)}};
   status_["functional_alias"] = functional_alias_;
+  status_["app_priority"] = app_priority_ ? Json(*app_priority_) : Json(nullptr);
   status_["adhoc_alert_state"] = ah_mea_ == 4   ? "AH-MEA 4: adhoc-emergency-alert-cancel-pending"
                                  : ah_mea_ == 3 ? "AH-MEA 3: adhoc-emergency-alert-initiated"
                                  : ah_mea_ == 2 ? "AH-MEA 2: adhoc-emergency-alert-confirm-pending"
@@ -346,14 +374,7 @@ void Client::save_status(std::uint64_t now) {
 //------------------------------------------------------------------------------
 // Helper: the floor participant state (TS 24.380 clause 6.2.4) and the priority state of the status file.
 void Client::floor_and_priority_status() {
-  switch (floor_timers_.state()) {
-  case FloorParticipantState::NoPermission: status_["floor_state"] = "NoPermission"; break;
-  case FloorParticipantState::PendingRequest: status_["floor_state"] = "PendingRequest"; break;
-  case FloorParticipantState::HasPermission: status_["floor_state"] = "HasPermission"; break;
-  case FloorParticipantState::PendingRelease: status_["floor_state"] = "PendingRelease"; break;
-  case FloorParticipantState::Queued: status_["floor_state"] = "Queued"; break;
-  case FloorParticipantState::Releasing: status_["floor_state"] = "Releasing"; break;
-  }
+  status_["floor_state"] = floor_state_name(floor_timers_.state());
   talkers_status();
   status_["media_flow"] = media_flow_stopped_ ? "stopped" : "flowing";
   status_["floor_overridden"] = floor_overridden_;
@@ -377,16 +398,22 @@ void Client::floor_and_priority_status() {
   status_["group"] = group();
   status_["imminent_group_state"] = imminent_group_states_;
   status_["emergency_state"] = emergency_state_; // TS 24.379 annex G.1
+  // TS 24.379 annex G.5: this client's own emergency alert on the selected group ("MEA 2" is "alert_pending").
+  status_["emergency_alert_state"] = own_alert_initiated_ ? "MEA 3: emergency-alert-initiated" : "MEA 1: no-alert";
   status_["adhoc_redirections"] = adhoc_redirections_; // TS 24.379 clause 17.2.7.1
   // TS 24.379 clause 17.2.2.1: the preconfigured group keying the ad hoc call, and those whose GMKs are wanted.
   status_["adhoc_security_group"] = adhoc_security_group_;
   status_["adhoc_security_groups"] = adhoc_security_groups_;
+  // TS 33.180 clauses 7.3.4 and 7.3.5: the broadcast groups whose GMK was asked for on a hierarchy call invitation.
+  status_["broadcast_key_groups"] = broadcast_key_groups_;
   // TS 24.379 clause 18.1.1: "sent" {target, group, status, warning, outcome, request} of this user's last trigger,
   // "received" {from, group, status, warning, floor_requested} of the last one received.
   status_["remote_floor"] = remote_floor_;
   // TS 24.379 clause 9A.2.1.3: whether this user's functional alias status subscription is in place ("active" from
   // its SUBSCRIBE until a NOTIFY ends it, else "none"); its last answer in functional_alias_subscription_result.
   status_["functional_alias_subscription"] = alias_status_dialog_.empty() ? "none" : "active"; // group -> MIG state (TS 24.379 clause 10.1.6.2) // the selected group (TS 24.379 clauses 9.2.1.2, 10.1.4.2.2 step 2)
+  // TS 24.379 clause 9A.2.1.3 step 2a: the users of each followed alias, from its last per-functional alias NOTIFY.
+  status_["alias_users"] = alias_users_;
   // TS 24.379 clause 10.1.4.2: "sent", this user's last remote group selection request and its outcome
   // ({target, group, status, warning, outcome, request[, from]}); "received", the last request received
   // ({from, group, affiliation_required, outcome}).
@@ -417,7 +444,7 @@ Client::Client(Json cfg, bool disable_tls)
       sip_(client_sip_config(cfg_, disable_tls),
            {[this](const SipMessage &message) { return incoming(message); },
             [this](std::string_view id, SipCallState state, int code) {
-              if (pre_session_state(id, state)) return;
+              if (pre_session_state(id, state) || mcdata_pre_state(id, state) || mcvideo_pre_state(id, state)) return;
               if (mcvideo_closing(id, state) || mcvideo_call_state(id, state)) return;
               call_state(id, state, code);
             },
@@ -429,6 +456,12 @@ Client::Client(Json cfg, bool disable_tls)
                 return;
               }
               if (mcvideo_closing_.contains(std::string(dialog))) return;
+              try {
+                if (mcvideo_pre_media(dialog, media)) return;
+              } catch (const std::exception &error) {
+                failure(std::string("MCVideo pre-established session media: ") + error.what());
+                return;
+              }
               // The media of the MCVideo call's dialog: a refusal ends that call (mcvideo_end_call and its own
               // dialog), never the MCPTT call of dialog_.
               try {
@@ -483,6 +516,14 @@ Client::Client(Json cfg, bool disable_tls)
   local_.protected_media = protected_media();
   if (cfg_.at("mcptt").contains("multicast"))
     throw std::runtime_error("mcptt.multicast is replaced by the MBMS procedures (the mbms block)");
+  // mcptt.user_requested_priority: an application priority requested from the start (client_rules::application_priority
+  // reads it, a number or its decimal string; absent or null: none).
+  if (const auto &mcptt = cfg_.at("mcptt"); mcptt.contains("user_requested_priority")) {
+    const auto &value = mcptt.at("user_requested_priority");
+    if (!value.is_null())
+      app_priority_ = client_rules::application_priority(
+          value.is_number_unsigned() ? std::to_string(value.get<unsigned long>()) : value.get<std::string>());
+  }
   open_live_audio();
   if (mcvideo_enabled()) open_live_video();
   floor_timers_ = participant_timers();
@@ -544,6 +585,13 @@ void Client::read_mcvideo_profile() {
       located.push_back({{"alias", alias.alias}, {"manual_deactivation_locked", alias.manual_deactivation_locked}});
     }
   mcvideo_profile_["location_functional_aliases"] = located;
+  // TS 24.281 clauses 8.2.1.7.2 and 8.2.1.2: the affiliation rules of the <MCVideoGroupInfo> elements
+  // (mcvideo/location_rules.cpp).
+  take_mcvideo_profile_rules(response.body);
+  // TS 24.281 clause 9.2.4.2.1 1): the users whose selected group this user may change, the <entry> elements of the
+  // <RemoteGroupSelectionURIList> of the MCVideo user profile (TS 24.484 clause 9.3.2).
+  mcvideo_profile_["remote_selection_targets"] =
+      client_rules::parse_profile_uri_entries(response.body, "RemoteGroupSelectionURIList");
   status_["mcvideo_profile"] = mcvideo_profile_;
   event("document_retrieved", {{"resource", path}, {"bytes", response.body.size()}});
   event("mcvideo_profile_read", {{"groups", profile.groups.size()}, {"actions", profile.actions.size()}});
@@ -567,10 +615,19 @@ void Client::read_mcdata_profile() {
   mcdata_profile_kms_ = profile.one_to_one_kms;
   mcdata_alert_entry_info_ = profile.group_alert_entry_info;
   mcdata_alert_entry_uri_ = profile.group_alert_uri;
+  mcdata_emergency_entry_info_ = profile.emergency_group_entry_info; // TS 24.282 clause 6.2.8.1.8
+  mcdata_emergency_entry_uri_ = profile.emergency_group_uri;
+  mcdata_imminent_entry_info_ = profile.imminent_group_entry_info;
+  mcdata_imminent_entry_uri_ = profile.imminent_group_uri;
+  mcdata_private_alert_entry_info_ = profile.one_to_one_alert_entry_info; // TS 24.282 clause 6.2.8.3.1.3 2)
+  mcdata_private_alert_entry_uri_ = profile.one_to_one_alert_uri;
+  mcdata_profile_content_server_ = profile.content_server_uri; // TS 24.282 clauses 10.2.2.1 p2, 10.2.4.1 p2 2)a)
   mcdata_profile_loaded_ = true;
+  take_mcdata_profile_rules(response.body); // TS 24.282 clauses 22.2.1.4 and 8.2.6.2 (mcdata/location_rules.cpp)
   status_["mcdata_profile"] = {{"user_id", profile.user_id},
                                {"profile_index", profile.profile_index},
                                {"actions", profile.actions},
+                               {"content_server", profile.content_server_uri},
                                {"etag", response.headers.at("etag")}};
   event("document_retrieved", {{"resource", path}, {"bytes", response.body.size()}});
   event("mcdata_profile_read", {{"actions", profile.actions.size()}});
@@ -735,6 +792,7 @@ void Client::registration_answered(const SipResponse &response) {
   // RFC 3261 section 10.2.4: refreshes keep the Call-ID; a new registration (another process, or after a network
   // deregistration, SipEngine::registration_ended) has its own. The response's dialog ID is its Call-ID.
   if (!response.dialog_id.empty()) registration_call_id_ = response.dialog_id;
+  registration_cseq_ = client_rules::cseq_number(get_header(response.headers, "CSeq"));
   // TS 24.229 clause 5.1.1.4.1: the duration of this registration, for the reregistration time of a shortened one
   // (core/reg_event.cpp): the expires parameter of the Contact or the Expires header field of the 200 (OK).
   {
@@ -934,10 +992,52 @@ void Client::provision_identity_keys() {
 }
 
 //------------------------------------------------------------------------------
-// Helper: one pass of the run loop: SIP events, the worker thread's results, due and scheduled tasks, control commands, floor and media packets,
+// openmcs-server prototype/resiprocate/PLAN.md phase 4: the sockets whose packets end the run loop's SIP wait: floor
+// control and audio, the live audio input, the MCVideo call, the multicast, MBMS and MCVideo multicast sockets, the
+// pre-established session's RTCP and the IP connectivity tunnel.
+std::vector<int> Client::wake_sockets() const {
+  std::vector<int> sockets{floor_.fd(), audio_.fd()};
+  const auto add = [&sockets](const std::unique_ptr<UdpSocket> &socket) {
+    if (socket) sockets.push_back(socket->fd());
+  };
+  add(live_);
+  if (mcvideo_call_) {
+    add(mcvideo_call_->audio);
+    add(mcvideo_call_->video);
+    add(mcvideo_call_->control);
+  }
+  add(multicast_socket_);
+  add(mcvideo_multicast_socket_);
+  for (const auto &[tmgi, bearer] : mbms_bearers_) add(bearer.socket);
+  if (pre_session_) add(pre_session_->rtcp);
+  add(ipcon_socket_);
+  if (live_video_fd_ >= 0) sockets.push_back(live_video_fd_);
+  return sockets;
+}
+
+//------------------------------------------------------------------------------
+// Helper: the floor control packets waiting on the floor control socket (up to 32), ICE checks of a pre-established
+// session aside (RFC 7983).
+void Client::floor_poll() {
+  for (int index = 0; index < 32; index++) {
+    auto datagram = floor_.receive();
+    if (!datagram) break;
+    if (pre_session_stun(IceStream::Control, 1, *datagram)) continue;
+    try {
+      floor_packet(*datagram);
+    } catch (const std::exception &error) {
+      status_["floor_rejected_packets"] = status_.value("floor_rejected_packets", 0ULL) + 1;
+      event("floor_rejected", {{"reason", error.what()}});
+    }
+  }
+}
+
+//------------------------------------------------------------------------------
+// Helper: one pass of the run loop: SIP events (the wait ends early for a packet on a media socket, wake_sockets), the worker thread's results, due and scheduled tasks, control commands, floor and media packets,
 // the MCVideo media and the periodic tick.
 void Client::run_once() {
-  sip_.poll(std::chrono::milliseconds(5));
+  const auto sockets = wake_sockets();
+  sip_.poll(std::chrono::milliseconds(5), sockets);
   // The results of the worker thread (token grants) run as scheduled tasks.
   for (auto &task : handoff_.take()) pending_.push_back(std::move(task));
   for (auto due = timed_.begin(); due != timed_.end() && due->first <= monotonic_ms(); due = timed_.erase(due))
@@ -954,22 +1054,15 @@ void Client::run_once() {
     } catch (const std::exception &error) {
       failure(error.what());
     }
-  for (int index = 0; index < 32; index++) {
-    auto datagram = floor_.receive();
-    if (!datagram) break;
-    if (pre_session_stun(IceStream::Control, 1, *datagram)) continue; // RFC 7983: ICE checks of the session
-    try {
-      floor_packet(*datagram);
-    } catch (const std::exception &error) {
-      status_["floor_rejected_packets"] = status_.value("floor_rejected_packets", 0ULL) + 1;
-      event("floor_rejected", {{"reason", error.what()}});
-    }
-  }
+  floor_poll();
   receive_live_audio();
   if (mcvideo_enabled()) receive_live_video();
   multicast_poll();
   mbms_poll();
   mcvideo_multicast_poll();
+  // Again before the speech: a Floor Taken that arrived while the subchannels were served (joining one sends a SIP
+  // request) names the SSRC of the speech behind it, which audio_packet would otherwise drop as unknown.
+  floor_poll();
   for (int index = 0; index < 32; index++) {
     auto datagram = audio_.receive();
     if (!datagram) break;

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.alert
@@ -13,7 +13,7 @@ import org.openmcx.client.mcptt.McpttInfo
 import org.openmcx.client.mcvideo.EmergencyLocation
 import org.openmcx.client.mcvideo.McvideoInfo
 
-/** The alert fields of the info documents, in the order and form the OpenMCX servers write and read them. */
+/** The alert fields of the info documents, in the order and form the OpenMCS servers write and read them. */
 class AlertInfoTest {
     private val mcptt = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><mcpttinfo xmlns=\"urn:3gpp:ns:mcpttInfo:1.0\"><mcptt-Params>"
 
@@ -76,6 +76,23 @@ class AlertInfoTest {
         val xml = McvideoInfo(clientId = "urn:uuid:1", adhocAlert = true, participantCriteria = "affiliated:sip:operations@mcx.test").encode()
         assertTrue(xml, "<call-participants-criteria>affiliated:sip:operations@mcx.test</call-participants-criteria><adhoc-alert-ind>true</adhoc-alert-ind>" in xml)
         assertEquals(true, McvideoInfo.parse(xml).adhocAlert)
+    }
+
+    /** TS 24.281 §11.2.1.4, §11.2.1.5: the MCVideo area notices as the server writes them (associated group as text). */
+    @Test
+    fun mcvideoAreaNotices() {
+        val head = "<?xml version=\"1.0\"?><mcvideoinfo xmlns=\"urn:3gpp:ns:mcvideoInfo:1.0\"><mcvideo-Params>"
+        val alertArea = McvideoInfo.parse(head + "<anyExt><emergency-alert-area-ind>false</emergency-alert-area-ind></anyExt></mcvideo-Params></mcvideoinfo>")
+        assertEquals(false, alertArea.emergencyAlertArea)
+        val groupArea = McvideoInfo.parse(head + "<associated-group-id>sip:video-a@mcx.test</associated-group-id>" +
+            "<anyExt><group-geo-area-ind>true</group-geo-area-ind></anyExt></mcvideo-Params></mcvideoinfo>")
+        assertEquals(true, groupArea.groupGeoArea)
+        assertEquals("sip:video-a@mcx.test", groupArea.associatedGroupId)
+        val inExt = McvideoInfo.parse(head + "<anyExt><associated-group-id>sip:video-b@mcx.test</associated-group-id></anyExt></mcvideo-Params></mcvideoinfo>")
+        assertEquals("sip:video-b@mcx.test", inExt.associatedGroupId)
+        val back = McvideoInfo.parse(McvideoInfo(associatedGroupId = "sip:video-a@mcx.test", groupGeoArea = false).encode())
+        assertEquals("sip:video-a@mcx.test", back.associatedGroupId)
+        assertEquals(false, back.groupGeoArea)
     }
 
     @Test

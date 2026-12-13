@@ -1,5 +1,5 @@
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 # The MC client image (openmcx-client): one build stage on the development image, then a slim Ubuntu image with
@@ -7,7 +7,7 @@
 # plus curl and Python for the lab's health checks. Build with tools/build-image, which stages this repository under
 # /client and the needed openmcx-server files under /openmcx-server.
 
-ARG DEV_IMAGE=openmcx-dev:0.4
+ARG DEV_IMAGE=openmcx-dev:0.6
 ARG RUNTIME_BASE=ubuntu:24.04@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3
 
 #------------------------------------------------------------------------------
@@ -30,12 +30,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=build /build/mcx-client.stripped /usr/local/bin/mcx-client
 COPY openmcx-server/tools/healthcheck.py /healthcheck.py
 COPY LICENSE NOTICE /usr/share/doc/openmcx-client/
-# hostap's licence (BSD) for the MILENAGE of the IMS AKA ISIM (openmcx-server dependencies/hostap).
+# hostap's licence (BSD) for the MILENAGE of the IMS AKA ISIM (openmcs-server dependencies/hostap).
 COPY openmcx-server/dependencies/hostap/README /usr/share/doc/openmcx-client/hostap-README
-# libsrtp's licence (BSD-3-Clause): the client links the development image's libsrtp, built with OpenMCX's patch
-# (openmcx-server dependencies/libsrtp), statically.
+# libsrtp's licence (BSD-3-Clause): the client links the development image's libsrtp, built with OpenMCS's patch
+# (openmcs-server dependencies/libsrtp), statically.
 COPY --from=build /usr/local/share/doc/libsrtp/LICENSE /usr/share/doc/openmcx-client/libsrtp-LICENSE
+# reSIProcate's licences (the Vovida Software License 1.0 and, for its bundled resolver, c-ares's): the client links
+# the development image's rutil, resip and dum statically (openmcs-server dependencies/resiprocate).
+COPY --from=build /opt/resiprocate/share/doc/resiprocate/LICENSE.md /usr/share/doc/openmcx-client/resiprocate-LICENSE.md
 LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later" \
-      org.opencontainers.image.source="https://github.com/openMCX/openmcx-client"
+      org.opencontainers.image.source="https://github.com/openMCS/openmcs-client"
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/mcx-client"]

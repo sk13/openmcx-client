@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.idms
@@ -31,7 +31,7 @@ private class FakeIdms(var nonceOverride: String? = null, var stateOverride: Str
     var extraClaims = ""
     var tokenType = "Bearer"
     /** The authorization endpoint answers a client accepting text/html with the user authentication form (as the
-     * OpenMCX IdMS and third-party ones do); false: with the request ID of the OpenMCX 1.0.0 IdMS only. */
+     * OpenMCS IdMS and third-party ones do); false: with the request ID of the OpenMCS 1.0.0 IdMS only. */
     var form = true
     var cookie: String? = null
     /** The discovery documents fetched. */
@@ -176,7 +176,7 @@ class IdmsTest {
 
     @Test
     fun directLoginFallsBackToTheRequestId() = runTest {
-        // The IdMS of OpenMCX 1.0.0: no form, the request ID for POST /login.
+        // The IdMS of OpenMCS 1.0.0: no form, the request ID for POST /login.
         val idms = FakeIdms().apply { form = false }
         assertEquals("AT", client(idms).loginDirect("alice", "secret").accessToken)
         assertEquals(null, idms.cookie)
@@ -226,6 +226,9 @@ class IdmsTest {
             " 3gpp:mc:video_service 3gpp:mc:video_config_management_service 3gpp:mc:video_group_management_service" +
             " 3gpp:mc:ptt_key_management_service 3gpp:mc:video_key_management_service",
             IdmsClient.scope(listOf("ptt", "data", "video"), listOf("ptt", "video")))
+        // TS 33.180 table B.4.2.2-1: a client with a SEAL location management server asks for its scope too.
+        assertEquals("openid 3gpp:mc:ptt_service 3gpp:mc:ptt_config_management_service 3gpp:mc:ptt_group_management_service" +
+            " 3gpp:mc:location_management_service", IdmsClient.scope(listOf("ptt"), location = true))
     }
 
     @Test

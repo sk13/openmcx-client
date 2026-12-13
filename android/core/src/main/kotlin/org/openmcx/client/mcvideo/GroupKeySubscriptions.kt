@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.mcvideo
@@ -52,6 +52,9 @@ internal class GroupKeySubscriptions(private val clock: () -> Long = System::cur
             if (dialog != null && group != null) dialog to group else null
         }
     }
+
+    /** The groups subscribed to (sent or accepted). */
+    fun groupsSubscribed(): Set<String> = groups.values.toSet()
 
     /** The group of the subscription with [callId], if it is one of these. */
     fun group(callId: String): String? = groups[callId]

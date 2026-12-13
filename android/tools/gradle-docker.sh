@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 # Run the Gradle wrapper inside the Android build image; nothing is installed on the host.
@@ -11,6 +11,7 @@
 # does not exist it is created (keytool in the build image) with a random password kept in ~/.android/openmcx-release.pass
 # (mode 600). Back both files up: updates must be signed with the same key to install over earlier builds. To use another key,
 # export MCX_RELEASE_KEYSTORE, MCX_RELEASE_STORE_PASSWORD, MCX_RELEASE_KEY_ALIAS and optionally MCX_RELEASE_KEY_PASSWORD.
+# Of the repository only android/ is mounted, and, read-only, the XML schemas the core tests use (linux/tests/schemas).
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 image="${MCX_ANDROID_BUILD_IMAGE:-mcx-android-build:jdk17-sdk37}"
@@ -40,6 +41,7 @@ case "$*" in *Release*)
     -e MCX_RELEASE_KEYSTORE=/release.jks)
   ;;
 esac
+schemas="$(dirname "$here")/linux/tests/schemas"
 exec docker run --rm -u "$(id -u):$(id -g)" -e HOME=/home/builder -e ANDROID_USER_HOME=/home/builder/.android \
-  -e GRADLE_USER_HOME=/gradle -v mcx-android-gradle:/gradle -v "$here:$here" -w "$here" "${keystore[@]}" "${release[@]}" \
+  -e GRADLE_USER_HOME=/gradle -v mcx-android-gradle:/gradle -v "$here:$here" -v "$schemas:$schemas:ro" -w "$here" "${keystore[@]}" "${release[@]}" \
   "$image" sh -c 'mkdir -p "$ANDROID_USER_HOME" && { [ ! -f /host-debug.keystore ] || cp /host-debug.keystore "$ANDROID_USER_HOME/debug.keystore"; } && exec ./gradlew "$@"' gradle "$@"

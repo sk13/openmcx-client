@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.location
@@ -12,7 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
 
-/** Ported from the OpenMCX server's tests/test_location.cpp: the same known answers and the same trigger scenario. */
+/** Ported from the OpenMCS server's tests/test_location.cpp: the same known answers and the same trigger scenario. */
 class LocationTest {
     private fun near(a: Double, b: Double, tolerance: Double) = abs(a - b) <= tolerance
     private fun square(lat: Double, lon: Double, half: Double) = Area(polygon = listOf(Point.at(lat - half, lon - half),
@@ -105,12 +105,37 @@ class LocationTest {
     }
 
     /** The server test's trigger scenario, step by step (TS 24.379 §13.3). */
+    /**
+     * TS 24.379 §6.2.9.1 2) c) i): an emergency alert's <CurrentLocation> has what <EmergencyLocationInformation> asks
+     * for (here the serving ECGI, not the coordinate); without one, none (2) d): the alert sends its coordinate).
+     */
+    @Test fun emergencyAlertLocationFollowsTheConfiguration() {
+        val rep = Reporter()
+        rep.position(Point.at(48.0, 2.0))
+        rep.radio(Dimension.CELL, ecgi)
+        assertNull(rep.emergencyAlertLocation())
+        rep.configure(Configuration(nonEmergency = Requested(coordinate = true)), 0)
+        assertNull(rep.emergencyAlertLocation())
+        rep.configure(Configuration(nonEmergency = Requested(coordinate = true), emergency = Requested(servingEcgi = true)), 0)
+        val located = rep.emergencyAlertLocation()!!
+        assertEquals(ecgi, located.servingEcgi)
+        assertNull(located.coordinate)
+        assertTrue("Emergency" in LocationInfo.reportXml(Report(emergency = true, location = located), LocationService.MCPTT))
+    }
+
     @Test fun reporterScenario() {
         val rep = Reporter()
         assertNull(rep.poll(0))
         rep.position(Point.at(48.0, 1.97))
         val answered = rep.answer("r0", 0)
         assertTrue(answered.id == "r0" && answered.location.coordinate != null)
+        // TS 24.282 §6.2.5.1 4)c) (D34): an MCData answer has the coordinate, whatever the configuration asks for.
+        Reporter().apply {
+            position(Point.at(48.0, 1.97))
+            configure(Configuration(nonEmergency = Requested(servingEcgi = true)), 0)
+            assertNull(answer("r1", 0).location.coordinate)
+            assertEquals(Point.at(48.0, 1.97), answer("r1", 0, withCoordinate = true).location.coordinate)
+        }
         rep.configure(c, 1000)
         assertTrue(rep.poll(1000) == null && rep.pending.isEmpty())
         rep.signal(Event.InitialLogOn)

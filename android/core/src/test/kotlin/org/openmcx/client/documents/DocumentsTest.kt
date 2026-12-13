@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package org.openmcx.client.documents
@@ -12,7 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DocumentsTest {
-    /** A TS 24.484 user profile as the OpenMCX CMS serves it (Go's encoding/xml namespace style). */
+    /** A TS 24.484 user profile as the OpenMCS CMS serves it (Go's encoding/xml namespace style). */
     private val profile = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
         "<mcptt-user-profile xmlns=\"urn:3gpp:mcptt:user-profile:1.0\" XUI-URI=\"sip:alice.mcptt@mcx.test\" user-profile-index=\"1\">" +
         "<Status>true</Status><ProfileName>mcptt-user-profile-1.xml</ProfileName>" +
@@ -43,6 +43,19 @@ class DocumentsTest {
             "</FunctionalAliasList></anyExt></OnNetwork></mcptt-user-profile>"
         assertEquals(listOf("sip:dispatcher.alias@mcx.test", "sip:reserve.alias@mcx.test"), UserProfile.parse(xml).functionalAliases)
         assertEquals(emptyList<String>(), UserProfile.parse(profile).functionalAliases)
+    }
+
+    @Test
+    fun remoteSelectionTargetsFromTheUserProfile() {
+        // TS 24.484 §8.3.2.1 item 10 g i: <OnNetwork>/<anyExt>/<RemoteGroupSelectionURIList>/<entry>/<uri-entry>, the
+        // users whose selected group this user may change (TS 24.379 §10.1.4.2.1 step 1); the groups are not among them.
+        val xml = "<mcptt-user-profile xmlns=\"urn:3gpp:mcptt:user-profile:1.0\" XUI-URI=\"sip:alice.mcptt@mcx.test\">" +
+            "<OnNetwork><MCPTTGroupInfo><entry><uri-entry>sip:operations@mcx.test</uri-entry></entry></MCPTTGroupInfo>" +
+            "<anyExt><RemoteGroupSelectionURIList><entry><uri-entry>sip:bob.mcptt@mcx.test</uri-entry></entry>" +
+            "<entry><uri-entry>sip:bob.mcptt@mcx.test</uri-entry></entry><entry><uri-entry/></entry>" +
+            "</RemoteGroupSelectionURIList></anyExt></OnNetwork></mcptt-user-profile>"
+        assertEquals(listOf("sip:bob.mcptt@mcx.test"), UserProfile.parse(xml).remoteSelectionTargets)
+        assertEquals(emptyList<String>(), UserProfile.parse(profile).remoteSelectionTargets)
     }
 
     @Test
